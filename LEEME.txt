@@ -1,0 +1,30 @@
+﻿BRILLO - control de brillo para Windows
+=======================================
+
+1. Doble clic en compilar.bat -> genera Brillo.exe y lo abre.
+   (Usa el compilador de .NET Framework 4 que ya trae Windows 11, no hay que instalar nada.)
+
+Uso
+- Slider o botones 0/25/50/75/100 para el brillo.
+- "Apagar pantalla": apaga los monitores (se encienden al mover el raton o pulsar una tecla).
+- Al cerrar la ventana se queda en la bandeja del sistema (icono de sol).
+  Clic derecho en el icono -> brillos rapidos, apagar pantalla o Salir.
+
+Como cambia el brillo
+- Portatil: brillo real de la pantalla integrada (WMI).
+- Monitores externos: brillo real por DDC/CI (activalo en el menu OSD del monitor si no responde).
+- "Atenuacion por software": oscurece cualquier pantalla con la rampa gamma (sirve para monitores
+  sin DDC/CI o para bajar por debajo del minimo del monitor). Al salir de la app se restaura.
+  Windows limita cuanto se puede oscurecer asi; para quitar el limite: doble clic en
+  desbloquear_gamma.reg (pide permisos de administrador) y reinicia.
+
+Filtros de color (tambien desde el menu de la bandeja -> Filtro)
+- Ninguno, Calido (slider = temperatura, de 6500 K a 1900 K), Grises, Sepia, Invertido y
+  Personalizado (3 sliders R, G, B para elegir el tinte).
+- El slider de debajo regula la intensidad. Funcionan con HDR y en todas las pantallas a la vez.
+- No pueden usarse a la vez que la Lupa de Windows. Al salir de la app se quitan.
+
+Extras
+- Rueda del raton sobre el icono de la bandeja: sube/baja el brillo de 5 en 5 sin abrir la ventana.
+- Interruptor "Iniciar con Windows": arranca minimizado en la bandeja al encender el PC.
+  (Si mueves Brillo.exe de carpeta, abrelo una vez y se actualiza la ruta sola.)

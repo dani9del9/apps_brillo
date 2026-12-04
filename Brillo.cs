@@ -1,0 +1,1062 @@
+﻿// Brillo - control de brillo de pantalla para Windows
+// Compatible con el compilador csc.exe de .NET Framework 4 (C# 5): sin $"", sin ?. , sin out var.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Management;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace Brillo
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool nuevo;
+            using (Mutex m = new Mutex(true, "Brillo_dmena_unica_instancia", out nuevo))
+            {
+                if (!nuevo) { MessageBox.Show("Brillo ya está abierto (mira en la bandeja del sistema).", "Brillo"); return; }
+                try { Native.SetProcessDPIAware(); } catch { }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm(Array.IndexOf(args, "--bandeja") >= 0));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Win32
+    static class Native
+    {
+        public const uint WM_SYSCOMMAND = 0x0112;
+        public const int SC_MONITORPOWER = 0xF170;
+        public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int left, top, right, bottom; }
+        public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, ref RECT rc, IntPtr data);
+        [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PHYSICAL_MONITOR
+        {
+            public IntPtr hPhysicalMonitor;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
+        }
+        [DllImport("dxva2.dll")] public static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
+        [DllImport("dxva2.dll")] public static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint size, [Out] PHYSICAL_MONITOR[] arr);
+        [DllImport("dxva2.dll")] public static extern bool GetMonitorBrightness(IntPtr h, out uint min, out uint cur, out uint max);
+        [DllImport("dxva2.dll")] public static extern bool SetMonitorBrightness(IntPtr h, uint value);
+        [DllImport("dxva2.dll")] public static extern bool DestroyPhysicalMonitor(IntPtr h);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAMP
+        {
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)] public ushort[] Red;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)] public ushort[] Green;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)] public ushort[] Blue;
+        }
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateDC(string driver, string device, string output, IntPtr init);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern bool SetDeviceGammaRamp(IntPtr hdc, ref RAMP ramp);
+        [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
+
+        // Magnification API: filtros de color a pantalla completa (requiere proceso de 64 bits)
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MAGCOLOREFFECT { [MarshalAs(UnmanagedType.ByValArray, SizeConst = 25)] public float[] m; }
+        [DllImport("Magnification.dll")] public static extern bool MagInitialize();
+        [DllImport("Magnification.dll")] public static extern bool MagUninitialize();
+        [DllImport("Magnification.dll")] public static extern bool MagSetFullscreenColorEffect(ref MAGCOLOREFFECT e);
+
+        // Hook de ratón de bajo nivel (rueda sobre el icono de la bandeja)
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc fn, IntPtr hMod, uint threadId);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int n, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
+        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
+        [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr extra; }
+        [StructLayout(LayoutKind.Sequential)] public struct NOTIFYICONIDENTIFIER { public uint cbSize; public IntPtr hWnd; public uint uID; public Guid guidItem; }
+        [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref NOTIFYICONIDENTIFIER id, out RECT rc);
+    }
+
+    // ------------------------------------------------------------------ Controladores de brillo
+    interface IControl
+    {
+        string Nombre { get; }
+        int Leer();            // -1 si no se puede leer
+        bool Poner(int pct);   // 0..100
+    }
+
+    // Pantalla interna de portátil (WMI)
+    class ControlWmi : IControl
+    {
+        public string Nombre { get { return "Pantalla integrada (WMI)"; } }
+
+        public static bool Disponible()
+        {
+            try
+            {
+                using (var s = new ManagementObjectSearcher("root\\WMI", "SELECT * FROM WmiMonitorBrightnessMethods"))
+                using (var r = s.Get()) return r.Count > 0;
+            }
+            catch { return false; }
+        }
+
+        public int Leer()
+        {
+            try
+            {
+                using (var s = new ManagementObjectSearcher("root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+                    foreach (ManagementObject o in s.Get()) return Convert.ToInt32(o["CurrentBrightness"]);
+            }
+            catch { }
+            return -1;
+        }
+
+        public bool Poner(int pct)
+        {
+            bool ok = false;
+            try
+            {
+                using (var s = new ManagementObjectSearcher("root\\WMI", "SELECT * FROM WmiMonitorBrightnessMethods"))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        o.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, (byte)pct });
+                        ok = true;
+                    }
+            }
+            catch { }
+            return ok;
+        }
+    }
+
+    // Monitor externo con DDC/CI
+    class ControlDdc : IControl
+    {
+        IntPtr h; uint min, max; string nombre;
+        ControlDdc(IntPtr h, uint min, uint max, string desc)
+        {
+            this.h = h; this.min = min; this.max = max;
+            nombre = string.IsNullOrEmpty(desc) ? "Monitor externo (DDC/CI)" : desc + " (DDC/CI)";
+        }
+        public string Nombre { get { return nombre; } }
+
+        public int Leer()
+        {
+            uint mn, cur, mx;
+            if (!Native.GetMonitorBrightness(h, out mn, out cur, out mx) || mx <= mn) return -1;
+            return (int)Math.Round((cur - mn) * 100.0 / (mx - mn));
+        }
+
+        public bool Poner(int pct)
+        {
+            uint v = (uint)Math.Round(min + (max - min) * pct / 100.0);
+            return Native.SetMonitorBrightness(h, v);
+        }
+
+        public void Liberar() { try { Native.DestroyPhysicalMonitor(h); } catch { } }
+
+        public static List<ControlDdc> Detectar()
+        {
+            var lista = new List<ControlDdc>();
+            var handles = new List<IntPtr>();
+            Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr hm, IntPtr dc, ref Native.RECT rc, IntPtr d) { handles.Add(hm); return true; }, IntPtr.Zero);
+            foreach (IntPtr hm in handles)
+            {
+                uint n;
+                if (!Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) || n == 0) continue;
+                var arr = new Native.PHYSICAL_MONITOR[n];
+                if (!Native.GetPhysicalMonitorsFromHMONITOR(hm, n, arr)) continue;
+                foreach (var pm in arr)
+                {
+                    uint mn, cur, mx;
+                    if (Native.GetMonitorBrightness(pm.hPhysicalMonitor, out mn, out cur, out mx) && mx > mn)
+                        lista.Add(new ControlDdc(pm.hPhysicalMonitor, mn, mx, pm.szPhysicalMonitorDescription));
+                    else
+                        Native.DestroyPhysicalMonitor(pm.hPhysicalMonitor);
+                }
+            }
+            return lista;
+        }
+    }
+
+    // Atenuación por software (rampa gamma) para cualquier pantalla
+    class ControlGamma : IControl
+    {
+        string dispositivo; int ultimo = 100;
+        public int LimiteAplicado = 100; // lo que Windows dejó aplicar realmente
+        public ControlGamma(string dispositivo) { this.dispositivo = dispositivo; }
+        public string Nombre { get { return dispositivo.Replace("\\\\.\\", "") + " (software)"; } }
+        public int Leer() { return ultimo; }
+
+        public bool Poner(int pct)
+        {
+            ultimo = pct;
+            // Windows rechaza rampas demasiado oscuras si no se desbloquea en el registro.
+            // Probamos el valor pedido y, si falla, vamos subiendo hasta que lo acepte.
+            for (int p = Math.Max(pct, 5); p <= 100; p += 5)
+            {
+                if (Aplicar(p / 100.0)) { LimiteAplicado = p; return true; }
+            }
+            return false;
+        }
+
+        public bool Aplicar(double f)
+        {
+            IntPtr dc = Native.CreateDC(null, dispositivo, null, IntPtr.Zero);
+            if (dc == IntPtr.Zero) return false;
+            try
+            {
+                var r = new Native.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                for (int i = 0; i < 256; i++)
+                {
+                    int v = (int)(i * 256 * f);
+                    if (v > 65535) v = 65535;
+                    r.Red[i] = r.Green[i] = r.Blue[i] = (ushort)v;
+                }
+                return Native.SetDeviceGammaRamp(dc, ref r);
+            }
+            finally { Native.DeleteDC(dc); }
+        }
+
+        public void Restaurar() { Aplicar(1.0); }
+    }
+
+    // ------------------------------------------------------------------ Filtros de color
+    static class Filtros
+    {
+        public static readonly string[] Nombres = { "Ninguno", "Cálido", "Grises", "Sepia", "Invertido", "Personalizado" };
+        public const int INVERTIDO = 4, PERSONALIZADO = 5;
+        public static int[] Rgb = { 100, 80, 60 }; // multiplicadores del filtro personalizado (0..100)
+        static bool activo;
+
+        public static bool Aplicar(int tipo, int intensidad)
+        {
+            if (!activo)
+            {
+                if (tipo == 0) return true;
+                try { if (!Native.MagInitialize()) return false; } catch { return false; }
+                activo = true;
+            }
+            var e = new Native.MAGCOLOREFFECT { m = Matriz(tipo, intensidad) };
+            try { return Native.MagSetFullscreenColorEffect(ref e); } catch { return false; }
+        }
+
+        public static void Quitar()
+        {
+            if (!activo) return;
+            try
+            {
+                var e = new Native.MAGCOLOREFFECT { m = Identidad() };
+                Native.MagSetFullscreenColorEffect(ref e);
+                Native.MagUninitialize();
+            }
+            catch { }
+            activo = false;
+        }
+
+        static float[] Identidad() { var m = new float[25]; for (int i = 0; i < 5; i++) m[i * 5 + i] = 1; return m; }
+
+        // Matriz 5x5 por filas: fila = canal de entrada (R,G,B,A,1), columna = canal de salida
+        static float[] Matriz(int tipo, int intensidad)
+        {
+            float f = Math.Max(0, Math.Min(100, intensidad)) / 100f;
+            var I = Identidad();
+            if (tipo == 0) return I;
+            if (tipo == 1)
+            {
+                float r, g, b;
+                Kelvin(6500 - 4600 * f, out r, out g, out b);   // de 6500 K (neutro) a 1900 K (vela)
+                I[0] = r; I[6] = g; I[12] = b;
+                return I;
+            }
+            if (tipo == PERSONALIZADO)
+            {
+                I[0] = Rgb[0] / 100f; I[6] = Rgb[1] / 100f; I[12] = Rgb[2] / 100f;
+                return I;
+            }
+            float[] F;
+            switch (tipo)
+            {
+                case 2: F = new float[] { .299f, .299f, .299f, 0, 0, .587f, .587f, .587f, 0, 0, .114f, .114f, .114f, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1 }; break;
+                case 3: F = new float[] { .393f, .349f, .272f, 0, 0, .769f, .686f, .534f, 0, 0, .189f, .168f, .131f, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1 }; break;
+                default: F = new float[] { -1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1 }; f = 1; break; // invertido siempre al 100 %
+            }
+            var m = new float[25];
+            for (int i = 0; i < 25; i++) m[i] = I[i] + (F[i] - I[i]) * f;
+            return m;
+        }
+
+        // Aproximación de Tanner Helland: temperatura de color -> multiplicadores RGB (0..1)
+        static void Kelvin(double k, out float r, out float g, out float b)
+        {
+            double t = k / 100.0, R, Gr, B;
+            if (t <= 66) R = 255; else R = 329.698727446 * Math.Pow(t - 60, -0.1332047592);
+            if (t <= 66) Gr = 99.4708025861 * Math.Log(t) - 161.1195681661; else Gr = 288.1221695283 * Math.Pow(t - 60, -0.0755148492);
+            if (t >= 66) B = 255; else if (t <= 19) B = 0; else B = 138.5177312231 * Math.Log(t - 10) - 305.0447927307;
+            r = (float)Math.Max(0, Math.Min(1, R / 255)); g = (float)Math.Max(0, Math.Min(1, Gr / 255)); b = (float)Math.Max(0, Math.Min(1, B / 255));
+        }
+    }
+
+    // ------------------------------------------------------------------ Estilo
+    static class G
+    {
+        public static readonly Color Oro = Color.Gold;                       // #FFD700
+        public static readonly Color OroOscuro = Color.FromArgb(184, 134, 11);
+        public static readonly Color Fondo = Color.FromArgb(22, 23, 28);
+        public static readonly Color Panel = Color.FromArgb(36, 38, 46);
+        public static readonly Color PanelHover = Color.FromArgb(48, 51, 62);
+        public static readonly Color Borde = Color.FromArgb(58, 61, 74);
+        public static readonly Color Texto = Color.FromArgb(236, 237, 242);
+        public static readonly Color Tenue = Color.FromArgb(138, 143, 160);
+        public static readonly Color Rojo = Color.FromArgb(235, 87, 100);
+
+        public static float Escala = 1f;
+        public static int S(float v) { return (int)Math.Round(v * Escala); }
+
+        public static GraphicsPath Redondo(RectangleF r, float rad)
+        {
+            var p = new GraphicsPath();
+            float d = rad * 2;
+            if (d > r.Height) d = r.Height;
+            if (d > r.Width) d = r.Width;
+            if (d < 1) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static void Sol(Graphics g, float cx, float cy, float radio, int pct, Color c)
+        {
+            int alfa = 90 + (int)(165 * pct / 100f);
+            Color col = Color.FromArgb(alfa, c);
+            float largo = radio * (0.35f + 0.65f * pct / 100f);
+            using (var p = new Pen(col, Math.Max(2f, radio * 0.28f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                for (int i = 0; i < 8; i++)
+                {
+                    double a = i * Math.PI / 4;
+                    float r1 = radio * 1.35f;
+                    g.DrawLine(p, (float)(cx + Math.Cos(a) * r1), (float)(cy + Math.Sin(a) * r1),
+                                  (float)(cx + Math.Cos(a) * (r1 + largo)), (float)(cy + Math.Sin(a) * (r1 + largo)));
+                }
+            using (var b = new SolidBrush(col)) g.FillEllipse(b, cx - radio, cy - radio, radio * 2, radio * 2);
+        }
+    }
+
+    abstract class Lienzo : Control
+    {
+        protected Lienzo()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = G.Fondo;
+            ForeColor = G.Texto;
+        }
+    }
+
+    // Slider dorado con bolita
+    class GoldSlider : Lienzo
+    {
+        int valor = 100;
+        bool arrastrando, hover;
+        public event EventHandler ValueChanged;
+        public Color C1 = G.OroOscuro, C2 = G.Oro;   // colores del relleno (inicio, fin)
+        static Color Claro(Color c) { return Color.FromArgb(c.R + (255 - c.R) * 45 / 100, c.G + (255 - c.G) * 45 / 100, c.B + (255 - c.B) * 45 / 100); }
+
+        public GoldSlider() { Cursor = Cursors.Hand; TabStop = true; }
+
+        public int Value
+        {
+            get { return valor; }
+            set
+            {
+                int v = Math.Max(0, Math.Min(100, value));
+                if (v == valor) return;
+                valor = v; Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        float Radio { get { return Height * 0.26f; } }
+        float Margen { get { return Height * 0.5f; } }
+        RectangleF Pista { get { float h = Height * 0.2f; return new RectangleF(Margen, Height / 2f - h / 2, Width - 2 * Margen, h); } }
+        int ValorDe(int x) { var p = Pista; return (int)Math.Round((x - p.X) * 100f / p.Width); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+            var p = Pista;
+            float rp = p.Height / 2;
+
+            using (var path = G.Redondo(p, rp)) using (var b = new SolidBrush(G.Panel)) g.FillPath(b, path);
+
+            // marcas cada 25 %
+            using (var b = new SolidBrush(G.Borde))
+                for (int i = 1; i < 4; i++)
+                {
+                    float mx = p.X + p.Width * i / 4f;
+                    g.FillEllipse(b, mx - 1.5f, p.Bottom + G.S(5), 3, 3);
+                }
+
+            float x = p.X + p.Width * valor / 100f;
+            if (x - p.X > 0.5f)
+            {
+                var f = new RectangleF(p.X, p.Y, Math.Max(x - p.X, p.Height), p.Height);
+                using (var path = G.Redondo(f, rp))
+                using (var b = new LinearGradientBrush(new RectangleF(p.X - 1, p.Y, p.Width + 2, p.Height), C1, C2, LinearGradientMode.Horizontal))
+                    g.FillPath(b, path);
+            }
+
+            float r = Radio * ((hover || arrastrando) ? 1.12f : 1f);
+            float cy = Height / 2f;
+            if (hover || arrastrando || Focused)
+            {
+                float h = r + Height * (arrastrando ? 0.2f : 0.14f);
+                using (var b = new SolidBrush(Color.FromArgb(arrastrando ? 60 : 35, C2))) g.FillEllipse(b, x - h, cy - h, 2 * h, 2 * h);
+            }
+            using (var b = new SolidBrush(Color.FromArgb(110, 0, 0, 0))) g.FillEllipse(b, x - r, cy - r + G.S(2), 2 * r, 2 * r);
+            using (var b = new LinearGradientBrush(new RectangleF(x - r, cy - r, 2 * r, 2 * r), Claro(C2), C2, LinearGradientMode.Vertical))
+                g.FillEllipse(b, x - r, cy - r, 2 * r, 2 * r);
+            using (var b = new SolidBrush(Color.FromArgb(255, 252, 235))) g.FillEllipse(b, x - r * 0.34f, cy - r * 0.34f, r * 0.68f, r * 0.68f);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button != MouseButtons.Left) return; Focus(); arrastrando = true; Value = ValorDe(e.X); Invalidate(); }
+        protected override void OnMouseMove(MouseEventArgs e) { if (arrastrando) Value = ValorDe(e.X); }
+        protected override void OnMouseUp(MouseEventArgs e) { arrastrando = false; Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnMouseWheel(MouseEventArgs e) { Value += e.Delta > 0 ? 5 : -5; }
+        protected override bool IsInputKey(Keys k)
+        {
+            Keys b = k & Keys.KeyCode;
+            return b == Keys.Left || b == Keys.Right || b == Keys.Up || b == Keys.Down || base.IsInputKey(k);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            int paso = e.Shift ? 10 : 1;
+            switch (e.KeyCode)
+            {
+                case Keys.Right: case Keys.Up: Value += paso; break;
+                case Keys.Left: case Keys.Down: Value -= paso; break;
+                case Keys.PageUp: Value += 10; break;
+                case Keys.PageDown: Value -= 10; break;
+                case Keys.Home: Value = 0; break;
+                case Keys.End: Value = 100; break;
+            }
+        }
+    }
+
+    // Botón tipo píldora
+    class Pildora : Lienzo
+    {
+        bool hover, pulsado, seleccionado;
+        public bool Peligro, IconoPower;
+
+        public Pildora(string texto)
+        {
+            Text = texto;
+            Cursor = Cursors.Hand;
+            Font = new Font("Segoe UI Semibold", 9.5f);
+        }
+
+        public bool Seleccionado { get { return seleccionado; } set { if (seleccionado != value) { seleccionado = value; Invalidate(); } } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+            var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Color fondo, borde, texto;
+            if (seleccionado) { fondo = G.Oro; borde = G.Oro; texto = Color.FromArgb(28, 24, 6); }
+            else if (Peligro)
+            {
+                fondo = pulsado ? Color.FromArgb(110, 40, 50) : hover ? Color.FromArgb(84, 34, 42) : Color.FromArgb(52, 28, 34);
+                borde = hover ? G.Rojo : Color.FromArgb(120, 52, 62);
+                texto = Color.FromArgb(255, 168, 176);
+            }
+            else
+            {
+                fondo = pulsado ? G.Borde : hover ? G.PanelHover : G.Panel;
+                borde = hover ? Color.FromArgb(150, G.Oro) : G.Borde;
+                texto = hover ? G.Oro : G.Texto;
+            }
+            float rad = Math.Min(Height / 2f, G.S(14));
+            using (var path = G.Redondo(r, rad))
+            {
+                using (var b = new SolidBrush(fondo)) g.FillPath(b, path);
+                using (var pen = new Pen(borde, 1f)) g.DrawPath(pen, path);
+            }
+
+            Size ts = TextRenderer.MeasureText(Text, Font);
+            int icono = IconoPower ? G.S(16) + G.S(8) : 0;
+            int x0 = (Width - ts.Width - icono) / 2;
+            if (IconoPower)
+            {
+                float s = G.S(16), cx = x0 + s / 2, cy = Height / 2f;
+                using (var pen = new Pen(texto, Math.Max(1.8f, G.Escala * 2f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    g.DrawArc(pen, cx - s * 0.42f, cy - s * 0.38f, s * 0.84f, s * 0.84f, -55, 290);
+                    g.DrawLine(pen, cx, cy - s * 0.5f, cx, cy - s * 0.05f);
+                }
+            }
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(x0 + icono, 0, ts.Width, Height), texto,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; pulsado = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { pulsado = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pulsado = false; Invalidate(); base.OnMouseUp(e); }
+    }
+
+    // Interruptor on/off con texto
+    class Interruptor : Lienzo
+    {
+        bool activo, hover;
+        public event EventHandler CheckedChanged;
+        public Interruptor(string texto) { Text = texto; Cursor = Cursors.Hand; Font = new Font("Segoe UI", 9.5f); }
+
+        public bool Checked
+        {
+            get { return activo; }
+            set { if (activo == value) return; activo = value; Invalidate(); if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty); }
+        }
+
+        protected override void OnClick(EventArgs e) { Checked = !Checked; base.OnClick(e); }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+            float h = G.S(22), w = G.S(40);
+            var pista = new RectangleF(1, (Height - h) / 2f, w, h);
+            using (var path = G.Redondo(pista, h / 2))
+            {
+                using (var b = new SolidBrush(activo ? G.Oro : G.Panel)) g.FillPath(b, path);
+                using (var pen = new Pen(activo ? G.Oro : (hover ? G.Tenue : G.Borde))) g.DrawPath(pen, path);
+            }
+            float d = h - G.S(6);
+            float bx = activo ? pista.Right - d - G.S(3) : pista.X + G.S(3);
+            using (var b = new SolidBrush(activo ? Color.FromArgb(28, 24, 6) : G.Tenue)) g.FillEllipse(b, bx, pista.Y + G.S(3), d, d);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle((int)w + G.S(12), 0, Width - (int)w - G.S(12), Height),
+                hover ? G.Texto : G.Tenue, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // Cabecera: sol que crece con el brillo + porcentaje grande
+    class Cabecera : Lienzo
+    {
+        int valor = 100;
+        public string Subtitulo = "";
+        Font fGrande = new Font("Segoe UI Semibold", 34f);
+        Font fPeque = new Font("Segoe UI", 9f);
+        public int Value { get { return valor; } set { valor = value; Invalidate(); } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            g.Clear(BackColor);
+
+            float cy = Height / 2f;
+            float cx = Height / 2f;
+            // halo suave detrás del sol
+            using (var path = new GraphicsPath())
+            {
+                float hr = Height * 0.48f;
+                path.AddEllipse(cx - hr, cy - hr, hr * 2, hr * 2);
+                using (var pb = new PathGradientBrush(path) { CenterColor = Color.FromArgb((int)(20 + 50 * valor / 100f), G.Oro), SurroundColors = new[] { Color.FromArgb(0, G.Oro) } })
+                    g.FillPath(pb, path);
+            }
+            G.Sol(g, cx, cy, Height * 0.15f, valor, G.Oro);
+
+            float tx = Height + G.S(8);
+            TextRenderer.DrawText(g, "BRILLO", fPeque, new Point((int)tx + G.S(3), G.S(6)), G.Tenue);
+            TextRenderer.DrawText(g, valor + "%", fGrande, new Point((int)tx, G.S(18)), G.Oro);
+            if (Subtitulo.Length > 0)
+                TextRenderer.DrawText(g, Subtitulo, fPeque, new Rectangle(0, 0, Width - G.S(4), G.S(26)), G.Tenue,
+                    TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // Colores oscuros para el menú de la bandeja
+    class ColoresMenu : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return G.Panel; } }
+        public override Color ImageMarginGradientBegin { get { return G.Panel; } }
+        public override Color ImageMarginGradientMiddle { get { return G.Panel; } }
+        public override Color ImageMarginGradientEnd { get { return G.Panel; } }
+        public override Color MenuBorder { get { return G.Borde; } }
+        public override Color MenuItemBorder { get { return Color.FromArgb(120, G.Oro); } }
+        public override Color MenuItemSelected { get { return G.PanelHover; } }
+        public override Color MenuItemSelectedGradientBegin { get { return G.PanelHover; } }
+        public override Color MenuItemSelectedGradientEnd { get { return G.PanelHover; } }
+        public override Color SeparatorDark { get { return G.Borde; } }
+        public override Color SeparatorLight { get { return G.Panel; } }
+    }
+
+    // ------------------------------------------------------------------ Ventana
+    class MainForm : Form
+    {
+        GoldSlider slider;
+        Cabecera cabecera;
+        Label lblInfo, lblAviso;
+        Interruptor chkSoftware, chkInicio;
+        bool ocultoAlInicio;
+        Native.LowLevelMouseProc hookProc;
+        IntPtr hook, trayHwnd;
+        uint trayId;
+        const string RUN = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        List<Pildora> pildoras = new List<Pildora>();
+        List<Pildora> pFiltros = new List<Pildora>();
+        GoldSlider sliderFiltro;
+        GoldSlider[] slidersRgb = new GoldSlider[3];
+        Panel sep2;
+        Label lblFiltro;
+        int filtro = 0;
+        System.Windows.Forms.Timer debounceFiltro;
+        int[] presets = { 0, 25, 50, 75, 100 };
+        NotifyIcon tray;
+        System.Windows.Forms.Timer debounce;
+        List<IControl> hardware = new List<IControl>();
+        List<ControlGamma> gamma = new List<ControlGamma>();
+        bool saliendo, iniciado;
+        const string REG = "Software\\BrilloApp";
+
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+
+        public MainForm(bool enBandeja)
+        {
+            ocultoAlInicio = enBandeja;
+            using (var gr = CreateGraphics()) G.Escala = gr.DpiX / 96f;
+            Func<float, int> S = G.S;
+
+            Text = "Brillo";
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = G.Fondo;
+            ForeColor = G.Texto;
+            Font = new Font("Segoe UI", 9.5f);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(S(440), S(590));
+            Icon = CrearIcono();
+
+            int m = S(24), ancho = S(440) - 2 * m;
+
+            cabecera = new Cabecera { Bounds = new Rectangle(m - S(6), S(16), ancho + S(6), S(86)) };
+            Controls.Add(cabecera);
+
+            slider = new GoldSlider { Bounds = new Rectangle(m - S(10), S(112), ancho + S(20), S(44)) };
+            slider.ValueChanged += delegate { cabecera.Value = slider.Value; MarcarPreset(); debounce.Stop(); debounce.Start(); };
+            Controls.Add(slider);
+
+            int gap = S(8), pw = (ancho - gap * (presets.Length - 1)) / presets.Length;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                int val = presets[i];
+                var b = new Pildora(val + "%") { Bounds = new Rectangle(m + i * (pw + gap), S(166), pw, S(32)) };
+                b.Click += delegate { slider.Value = val; slider.Focus(); };
+                pildoras.Add(b);
+                Controls.Add(b);
+            }
+
+            var btnApagar = new Pildora("Apagar pantalla") { Peligro = true, IconoPower = true, Bounds = new Rectangle(m, S(212), ancho, S(48)) };
+            btnApagar.Font = new Font("Segoe UI Semibold", 11f);
+            btnApagar.Click += delegate { ApagarPantalla(); };
+            Controls.Add(btnApagar);
+
+            Controls.Add(new Panel { BackColor = G.Borde, Bounds = new Rectangle(m, S(278), ancho, 1) });
+
+            // ---- Filtros de color
+            lblFiltro = new Label { Text = "FILTRO", ForeColor = G.Tenue, BackColor = G.Fondo, Font = new Font("Segoe UI", 9f), Bounds = new Rectangle(m, S(290), ancho, S(20)) };
+            Controls.Add(lblFiltro);
+            int fw3 = (ancho - 2 * gap) / 3;
+            for (int i = 0; i < Filtros.Nombres.Length; i++)
+            {
+                int tipo = i;
+                var b = new Pildora(Filtros.Nombres[i]) { Bounds = new Rectangle(m + (i % 3) * (fw3 + gap), S(314) + (i / 3) * S(40), fw3, S(32)) };
+                b.Click += delegate { PonerFiltro(tipo); };
+                pFiltros.Add(b);
+                Controls.Add(b);
+            }
+            sliderFiltro = new GoldSlider { Bounds = new Rectangle(m - S(10), S(394), ancho + S(20), S(36)) };
+            sliderFiltro.Value = 60;
+            sliderFiltro.ValueChanged += delegate { ActualizarEtiquetaFiltro(); debounceFiltro.Stop(); debounceFiltro.Start(); };
+            Controls.Add(sliderFiltro);
+            debounceFiltro = new System.Windows.Forms.Timer { Interval = 40 };
+            debounceFiltro.Tick += delegate { debounceFiltro.Stop(); AplicarFiltro(); };
+
+            Color[,] cols = { { Color.FromArgb(110, 20, 30), Color.FromArgb(255, 72, 84) },
+                              { Color.FromArgb(18, 90, 40), Color.FromArgb(70, 215, 110) },
+                              { Color.FromArgb(20, 45, 120), Color.FromArgb(80, 145, 255) } };
+            for (int i = 0; i < 3; i++)
+            {
+                int canal = i;
+                var sl = new GoldSlider { Bounds = new Rectangle(m - S(10), S(394) + i * S(34), ancho + S(20), S(34)), Visible = false };
+                sl.C1 = cols[i, 0]; sl.C2 = cols[i, 1];
+                sl.Value = Filtros.Rgb[i];
+                sl.ValueChanged += delegate { Filtros.Rgb[canal] = slidersRgb[canal].Value; ActualizarEtiquetaFiltro(); debounceFiltro.Stop(); debounceFiltro.Start(); };
+                slidersRgb[i] = sl;
+                Controls.Add(sl);
+            }
+
+            sep2 = new Panel { BackColor = G.Borde, Bounds = new Rectangle(m, S(442), ancho, 1) };
+            Controls.Add(sep2);
+
+            chkSoftware = new Interruptor("Atenuación por software (monitores sin DDC/CI)") { Bounds = new Rectangle(m, S(454), ancho, S(30)) };
+            chkSoftware.CheckedChanged += delegate { CambiarModo(); };
+            Controls.Add(chkSoftware);
+
+            chkInicio = new Interruptor("Iniciar con Windows (en la bandeja)") { Bounds = new Rectangle(m, S(486), ancho, S(30)) };
+            Controls.Add(chkInicio);
+
+            lblInfo = new Label { ForeColor = G.Tenue, BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(524), ancho, S(32)) };
+            Controls.Add(lblInfo);
+            lblAviso = new Label { ForeColor = Color.FromArgb(255, 160, 120), BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(556), ancho, S(32)) };
+            Controls.Add(lblAviso);
+
+            debounce = new System.Windows.Forms.Timer { Interval = 120 };
+            debounce.Tick += delegate { debounce.Stop(); if (iniciado) Aplicar(slider.Value); };
+
+            // Bandeja del sistema
+            var menu = new ContextMenuStrip { Renderer = new ToolStripProfessionalRenderer(new ColoresMenu()), ShowImageMargin = false, Font = new Font("Segoe UI", 9.5f) };
+            menu.Items.Add("Mostrar", null, delegate { Mostrar(); });
+            menu.Items.Add("Apagar pantalla", null, delegate { ApagarPantalla(); });
+            menu.Items.Add(new ToolStripSeparator());
+            foreach (int p in new[] { 100, 75, 50, 25, 0 })
+            {
+                int val = p;
+                menu.Items.Add("Brillo " + val + "%", null, delegate { slider.Value = val; });
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            var sub = new ToolStripMenuItem("Filtro") { ForeColor = G.Texto };
+            for (int i = 0; i < Filtros.Nombres.Length; i++)
+            {
+                int tipo = i;
+                sub.DropDownItems.Add(new ToolStripMenuItem(Filtros.Nombres[i], null, delegate { PonerFiltro(tipo); }) { ForeColor = G.Texto });
+            }
+            sub.DropDown.Renderer = menu.Renderer;
+            ((ToolStripDropDownMenu)sub.DropDown).ShowImageMargin = false;
+            menu.Items.Add(sub);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Salir", null, delegate { saliendo = true; Close(); });
+            foreach (ToolStripItem it in menu.Items) it.ForeColor = G.Texto;
+            tray = new NotifyIcon { Icon = Icon, Text = "Brillo", Visible = true, ContextMenuStrip = menu };
+            tray.MouseClick += delegate (object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Mostrar(); };
+
+            Shown += delegate { slider.Focus(); };
+            Resize += delegate { if (WindowState == FormWindowState.Minimized) Hide(); };
+            FormClosing += delegate (object s, FormClosingEventArgs e)
+            {
+                if (!saliendo && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
+                Guardar();
+                Filtros.Quitar();
+                foreach (var g in gamma) g.Restaurar();
+                foreach (var c in hardware) { var d = c as ControlDdc; if (d != null) d.Liberar(); }
+                if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+                tray.Visible = false;
+            };
+
+            // Iniciar con Windows
+            bool inicio = false;
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RUN)) inicio = k != null && k.GetValue("Brillo") != null;
+                if (inicio) PonerInicio(true); // por si el .exe se ha movido de sitio
+            }
+            catch { }
+            chkInicio.Checked = inicio;
+            chkInicio.CheckedChanged += delegate { PonerInicio(chkInicio.Checked); };
+
+            Inicializar();
+            InstalarRueda();
+            if (ocultoAlInicio) tray.Text = "Brillo: " + slider.Value + "% (rueda para cambiar)";
+        }
+
+        void PonerFiltro(int tipo)
+        {
+            filtro = tipo;
+            for (int i = 0; i < pFiltros.Count; i++) pFiltros[i].Seleccionado = i == tipo;
+            ActualizarEtiquetaFiltro();
+            AplicarFiltro();
+        }
+
+        void ActualizarEtiquetaFiltro()
+        {
+            string extra;
+            if (filtro == 0) extra = "  ·  desactivado";
+            else if (filtro == 1) extra = string.Format("  ·  temperatura {0} K", (int)(6500 - 4600 * sliderFiltro.Value / 100f) / 100 * 100);
+            else if (filtro == Filtros.INVERTIDO) extra = "";
+            else if (filtro == Filtros.PERSONALIZADO) extra = string.Format("  ·  R {0}%  G {1}%  B {2}%", Filtros.Rgb[0], Filtros.Rgb[1], Filtros.Rgb[2]);
+            else extra = "  ·  intensidad " + sliderFiltro.Value + "%";
+            lblFiltro.Text = "FILTRO" + extra;
+            bool rgb = filtro == Filtros.PERSONALIZADO;
+            sliderFiltro.Visible = filtro != 0 && filtro != Filtros.INVERTIDO && !rgb;
+            foreach (var sl in slidersRgb) sl.Visible = rgb;
+            Colocar(rgb);
+        }
+
+        // Desplaza la parte de abajo cuando aparecen los 3 sliders RGB
+        void Colocar(bool rgb)
+        {
+            int d = rgb ? G.S(66) : 0;
+            SuspendLayout();
+            sep2.Top = G.S(442) + d;
+            chkSoftware.Top = G.S(454) + d;
+            chkInicio.Top = G.S(486) + d;
+            lblInfo.Top = G.S(524) + d;
+            lblAviso.Top = G.S(556) + d;
+            ClientSize = new Size(ClientSize.Width, G.S(590) + d);
+            ResumeLayout();
+        }
+
+        void AplicarFiltro()
+        {
+            if (!Filtros.Aplicar(filtro, sliderFiltro.Value))
+                lblAviso.Text = "No se ha podido aplicar el filtro (¿está abierta la Lupa de Windows?).";
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (ocultoAlInicio) { ocultoAlInicio = false; value = false; }
+            base.SetVisibleCore(value);
+        }
+
+        void PonerInicio(bool on)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(RUN))
+                {
+                    if (on) k.SetValue("Brillo", "\"" + Application.ExecutablePath + "\" --bandeja");
+                    else k.DeleteValue("Brillo", false);
+                }
+            }
+            catch { lblAviso.Text = "No se ha podido cambiar el inicio con Windows."; }
+        }
+
+        // ---- Rueda del ratón sobre el icono de la bandeja
+        void InstalarRueda()
+        {
+            try
+            {
+                var fw = typeof(NotifyIcon).GetField("window", BindingFlags.NonPublic | BindingFlags.Instance);
+                var fi = typeof(NotifyIcon).GetField("id", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (fw == null || fi == null) return;
+                trayHwnd = ((NativeWindow)fw.GetValue(tray)).Handle;
+                trayId = (uint)(int)fi.GetValue(tray);
+                hookProc = RuedaHook; // guardamos la referencia para que el GC no la libere
+                hook = Native.SetWindowsHookEx(14 /* WH_MOUSE_LL */, hookProc, Native.GetModuleHandle(null), 0);
+            }
+            catch { }
+        }
+
+        IntPtr RuedaHook(int n, IntPtr w, IntPtr l)
+        {
+            if (n >= 0 && w.ToInt64() == 0x020A /* WM_MOUSEWHEEL */)
+            {
+                try
+                {
+                    var d = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(l, typeof(Native.MSLLHOOKSTRUCT));
+                    var id = new Native.NOTIFYICONIDENTIFIER { cbSize = (uint)Marshal.SizeOf(typeof(Native.NOTIFYICONIDENTIFIER)), hWnd = trayHwnd, uID = trayId };
+                    Native.RECT r;
+                    if (Native.Shell_NotifyIconGetRect(ref id, out r) == 0 &&
+                        d.pt.x >= r.left && d.pt.x < r.right && d.pt.y >= r.top && d.pt.y < r.bottom)
+                    {
+                        short delta = (short)((d.mouseData >> 16) & 0xFFFF);
+                        int paso = delta > 0 ? 5 : -5;
+                        BeginInvoke((MethodInvoker)delegate { slider.Value += paso; });
+                        return new IntPtr(1); // nos comemos el evento
+                    }
+                }
+                catch { }
+            }
+            return Native.CallNextHookEx(hook, n, w, l);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int si = 1; DwmSetWindowAttribute(Handle, 20, ref si, 4);                // barra de título oscura
+                int cap = G.Fondo.R | (G.Fondo.G << 8) | (G.Fondo.B << 16);
+                DwmSetWindowAttribute(Handle, 35, ref cap, 4);                           // color de la barra (Win11)
+                int borde = G.Borde.R | (G.Borde.G << 8) | (G.Borde.B << 16);
+                DwmSetWindowAttribute(Handle, 34, ref borde, 4);                         // color del borde (Win11)
+            }
+            catch { }
+        }
+
+        void MarcarPreset()
+        {
+            for (int i = 0; i < presets.Length; i++) pildoras[i].Seleccionado = slider.Value == presets[i];
+        }
+
+        void Inicializar()
+        {
+            Cursor = Cursors.WaitCursor;
+            if (ControlWmi.Disponible()) hardware.Add(new ControlWmi());
+            foreach (var d in ControlDdc.Detectar()) hardware.Add(d);
+            foreach (var s in Screen.AllScreens) gamma.Add(new ControlGamma(s.DeviceName));
+            Cursor = Cursors.Default;
+
+            bool soft = false;
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(REG))
+                    if (k != null) soft = Convert.ToInt32(k.GetValue("Software", 0)) == 1;
+            }
+            catch { }
+            if (hardware.Count == 0) soft = true;
+
+            chkSoftware.Checked = soft;
+            CambiarModo();
+
+            int f = 0, fi = 60;
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(REG))
+                    if (k != null)
+                    {
+                        f = Convert.ToInt32(k.GetValue("Filtro", 0)); fi = Convert.ToInt32(k.GetValue("Intensidad", 60));
+                        string[] canales = { "R", "G", "B" };
+                        for (int i = 0; i < 3; i++) slidersRgb[i].Value = Convert.ToInt32(k.GetValue(canales[i], Filtros.Rgb[i]));
+                    }
+            }
+            catch { }
+            sliderFiltro.Value = fi;
+            debounceFiltro.Stop();
+            PonerFiltro(Math.Max(0, Math.Min(Filtros.Nombres.Length - 1, f)));
+
+            int actual = -1;
+            if (!soft) foreach (var c in hardware) { actual = c.Leer(); if (actual >= 0) break; }
+            if (actual < 0) actual = 100;
+            slider.Value = Math.Max(0, Math.Min(100, actual));
+            cabecera.Value = slider.Value;
+            MarcarPreset();
+            debounce.Stop();
+            iniciado = true;
+            if (soft) Aplicar(slider.Value);
+        }
+
+        void CambiarModo()
+        {
+            if (gamma.Count == 0 && hardware.Count == 0) return;
+            var nombres = new List<string>();
+            if (chkSoftware.Checked)
+            {
+                foreach (var g in gamma) nombres.Add(g.Nombre);
+            }
+            else
+            {
+                foreach (var g in gamma) g.Restaurar();
+                foreach (var c in hardware) nombres.Add(c.Nombre);
+            }
+            lblInfo.Text = nombres.Count == 0
+                ? "No se ha detectado ninguna pantalla con control de brillo por hardware. Activa la atenuación por software."
+                : "Controlando: " + string.Join(", ", nombres.ToArray());
+            int n = chkSoftware.Checked ? gamma.Count : hardware.Count;
+            cabecera.Subtitulo = n == 1 ? "1 pantalla" : n + " pantallas";
+            cabecera.Invalidate();
+            lblAviso.Text = "";
+            if (iniciado) Aplicar(slider.Value);
+        }
+
+        void Aplicar(int pct)
+        {
+            lblAviso.Text = "";
+            if (chkSoftware.Checked)
+            {
+                int limite = 0;
+                foreach (var g in gamma) { g.Poner(pct); limite = Math.Max(limite, g.LimiteAplicado); }
+                if (limite > pct)
+                    lblAviso.Text = string.Format("Windows limita la atenuación por software al {0}%. Ejecuta desbloquear_gamma.reg y reinicia para bajar más.", limite);
+            }
+            else
+            {
+                int fallos = 0;
+                foreach (var c in hardware) if (!c.Poner(pct)) fallos++;
+                if (fallos > 0) lblAviso.Text = "Alguna pantalla no ha aceptado el cambio (¿DDC/CI desactivado en el menú del monitor?).";
+            }
+            tray.Text = "Brillo: " + pct + "%";
+        }
+
+        void ApagarPantalla()
+        {
+            // Pequeña espera para que el movimiento del ratón del propio clic no la vuelva a encender
+            var t = new System.Windows.Forms.Timer { Interval = 600 };
+            t.Tick += delegate
+            {
+                t.Stop(); t.Dispose();
+                Native.PostMessage(Native.HWND_BROADCAST, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_MONITORPOWER), new IntPtr(2));
+            };
+            t.Start();
+        }
+
+        void Mostrar()
+        {
+            Show();
+            WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        void Guardar()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(REG))
+                {
+                    k.SetValue("Software", chkSoftware.Checked ? 1 : 0);
+                    k.SetValue("Filtro", filtro);
+                    k.SetValue("Intensidad", sliderFiltro.Value);
+                    k.SetValue("R", Filtros.Rgb[0]); k.SetValue("G", Filtros.Rgb[1]); k.SetValue("B", Filtros.Rgb[2]);
+                }
+            }
+            catch { }
+        }
+
+        static Icon CrearIcono()
+        {
+            var bmp = new Bitmap(64, 64);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var p = new Pen(G.Oro, 6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double a = i * Math.PI / 4;
+                        g.DrawLine(p, (float)(32 + Math.Cos(a) * 21), (float)(32 + Math.Sin(a) * 21), (float)(32 + Math.Cos(a) * 29), (float)(32 + Math.Sin(a) * 29));
+                    }
+                using (var b = new SolidBrush(G.Oro)) g.FillEllipse(b, 18, 18, 28, 28);
+            }
+            IntPtr h = bmp.GetHicon();
+            Icon ic = (Icon)Icon.FromHandle(h).Clone();
+            Native.DestroyIcon(h);
+            bmp.Dispose();
+            return ic;
+        }
+    }
+}
