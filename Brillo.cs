@@ -85,6 +85,44 @@ namespace Brillo
         [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr extra; }
         [StructLayout(LayoutKind.Sequential)] public struct NOTIFYICONIDENTIFIER { public uint cbSize; public IntPtr hWnd; public uint uID; public Guid guidItem; }
         [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref NOTIFYICONIDENTIFIER id, out RECT rc);
+
+        // Inactividad y teclado
+        [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO lii);
+        [DllImport("kernel32.dll")] public static extern uint GetTickCount();
+        [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+
+        [DllImport("powrprof.dll")] public static extern uint CallNtPowerInformation(int level, IntPtr inBuf, uint inLen, out uint outBuf, uint outLen);
+        [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
+        [DllImport("user32.dll")] public static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSetting, int flags);
+        public static Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+
+        // ¿Hay un vídeo reproduciéndose o una app a pantalla completa?
+        public static bool PantallaOcupada()
+        {
+            try
+            {
+                uint estado;
+                // SystemExecutionState (16): ES_DISPLAY_REQUIRED (0x2) = alguna app pide mantener la pantalla encendida (vídeo, llamada...)
+                if (CallNtPowerInformation(16, IntPtr.Zero, 0, out estado, 4) == 0 && (estado & 0x2) != 0) return true;
+            }
+            catch { }
+            try
+            {
+                int q;
+                // 2 = app a pantalla completa, 3 = juego D3D a pantalla completa, 4 = modo presentación
+                if (SHQueryUserNotificationState(out q) == 0 && (q == 2 || q == 3 || q == 4)) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        public static uint MsInactivo()
+        {
+            var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref lii)) return 0;
+            return unchecked(GetTickCount() - lii.dwTime);
+        }
     }
 
     // ------------------------------------------------------------------ Controladores de brillo
@@ -303,6 +341,32 @@ namespace Brillo
             if (t <= 66) Gr = 99.4708025861 * Math.Log(t) - 161.1195681661; else Gr = 288.1221695283 * Math.Pow(t - 60, -0.0755148492);
             if (t >= 66) B = 255; else if (t <= 19) B = 0; else B = 138.5177312231 * Math.Log(t - 10) - 305.0447927307;
             r = (float)Math.Max(0, Math.Min(1, R / 255)); g = (float)Math.Max(0, Math.Min(1, Gr / 255)); b = (float)Math.Max(0, Math.Min(1, B / 255));
+        }
+    }
+
+    // ------------------------------------------------------------------ Cortina negra
+    // Mientras la pantalla está "apagada" cubrimos cada monitor de negro: si Windows la enciende
+    // un instante por mover el ratón, solo se ve negro hasta que la volvemos a apagar.
+    class Cortina : Form
+    {
+        public Cortina(Rectangle zona)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            BackColor = Color.Black;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = zona;
+            TopMost = true;
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 /* NOACTIVATE */ | 0x80 /* TOOLWINDOW */ | 0x8 /* TOPMOST */;
+                return cp;
+            }
         }
     }
 
@@ -621,7 +685,20 @@ namespace Brillo
         GoldSlider slider;
         Cabecera cabecera;
         Label lblInfo, lblAviso;
-        Interruptor chkSoftware, chkInicio;
+        Interruptor chkSoftware, chkInicio, chkSoloClic, chkInactividad;
+        NumericUpDown numInactividad;
+        Pildora pMin, pHoras;
+        bool unidadHoras;
+        System.Windows.Forms.Timer timerInactividad;
+        volatile bool apagada;          // pantalla apagada por la app: el ratón no la enciende
+        bool yaApagadaPorInactividad;
+        Interruptor chkRespetar;
+        uint ultimaOcupacion;                 // GetTickCount de la última vez que había vídeo / pantalla completa
+        List<Cortina> cortinas = new List<Cortina>();
+        int soltarPendiente;            // mensaje "botón soltado" que hay que tragarse tras el clic que despierta
+        Native.LowLevelMouseProc hookTecladoProc;
+        IntPtr hookTeclado;
+        List<KeyValuePair<Control, int>> abajo = new List<KeyValuePair<Control, int>>(); // controles que se desplazan con los sliders RGB
         bool ocultoAlInicio;
         Native.LowLevelMouseProc hookProc;
         IntPtr hook, trayHwnd;
@@ -659,7 +736,7 @@ namespace Brillo
             ForeColor = G.Texto;
             Font = new Font("Segoe UI", 9.5f);
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(S(440), S(590));
+            ClientSize = new Size(S(440), S(688));
             Icon = CrearIcono();
 
             int m = S(24), ancho = S(440) - 2 * m;
@@ -731,10 +808,39 @@ namespace Brillo
             chkInicio = new Interruptor("Iniciar con Windows (en la bandeja)") { Bounds = new Rectangle(m, S(486), ancho, S(30)) };
             Controls.Add(chkInicio);
 
-            lblInfo = new Label { ForeColor = G.Tenue, BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(524), ancho, S(32)) };
+            chkSoloClic = new Interruptor("Encender solo con clic o tecla (no al mover el ratón)") { Bounds = new Rectangle(m, S(518), ancho, S(30)) };
+            Controls.Add(chkSoloClic);
+
+            // Fila: [x] Apagar pantalla tras [ 15 ] (min) (horas)
+            chkInactividad = new Interruptor("Apagar pantalla tras") { Bounds = new Rectangle(m, S(550), S(196), S(30)) };
+            Controls.Add(chkInactividad);
+            numInactividad = new NumericUpDown
+            {
+                Minimum = 1, Maximum = 999, Value = 15,
+                BackColor = G.Panel, ForeColor = G.Texto, BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Segoe UI", 10f), TextAlign = HorizontalAlignment.Center,
+                Bounds = new Rectangle(m + S(198), S(551), S(62), S(28))
+            };
+            Controls.Add(numInactividad);
+            pMin = new Pildora("min") { Bounds = new Rectangle(m + S(268), S(551), S(56), S(28)) };
+            pHoras = new Pildora("horas") { Bounds = new Rectangle(m + S(330), S(551), ancho - S(330), S(28)) };
+            pMin.Click += delegate { PonerUnidad(false); };
+            pHoras.Click += delegate { PonerUnidad(true); };
+            Controls.Add(pMin); Controls.Add(pHoras);
+
+            chkRespetar = new Interruptor("No apagar con vídeo o pantalla completa") { Bounds = new Rectangle(m, S(584), ancho, S(30)) };
+            Controls.Add(chkRespetar);
+
+            lblInfo = new Label { ForeColor = G.Tenue, BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(622), ancho, S(32)) };
             Controls.Add(lblInfo);
-            lblAviso = new Label { ForeColor = Color.FromArgb(255, 160, 120), BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(556), ancho, S(32)) };
+            lblAviso = new Label { ForeColor = Color.FromArgb(255, 160, 120), BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(654), ancho, S(32)) };
             Controls.Add(lblAviso);
+
+            foreach (Control c in new Control[] { sep2, chkSoftware, chkInicio, chkSoloClic, chkInactividad, numInactividad, pMin, pHoras, chkRespetar, lblInfo, lblAviso })
+                abajo.Add(new KeyValuePair<Control, int>(c, c.Top));
+
+            timerInactividad = new System.Windows.Forms.Timer { Interval = 1000 };
+            timerInactividad.Tick += delegate { ComprobarInactividad(); };
 
             debounce = new System.Windows.Forms.Timer { Interval = 120 };
             debounce.Tick += delegate { debounce.Stop(); if (iniciado) Aplicar(slider.Value); };
@@ -775,6 +881,7 @@ namespace Brillo
                 foreach (var g in gamma) g.Restaurar();
                 foreach (var c in hardware) { var d = c as ControlDdc; if (d != null) d.Liberar(); }
                 if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+                if (hookTeclado != IntPtr.Zero) Native.UnhookWindowsHookEx(hookTeclado);
                 tray.Visible = false;
             };
 
@@ -790,7 +897,10 @@ namespace Brillo
             chkInicio.CheckedChanged += delegate { PonerInicio(chkInicio.Checked); };
 
             Inicializar();
+            CargarInactividad();
             InstalarRueda();
+            InstalarTeclado();
+            timerInactividad.Start();
             if (ocultoAlInicio) tray.Text = "Brillo: " + slider.Value + "% (rueda para cambiar)";
         }
 
@@ -822,12 +932,8 @@ namespace Brillo
         {
             int d = rgb ? G.S(66) : 0;
             SuspendLayout();
-            sep2.Top = G.S(442) + d;
-            chkSoftware.Top = G.S(454) + d;
-            chkInicio.Top = G.S(486) + d;
-            lblInfo.Top = G.S(524) + d;
-            lblAviso.Top = G.S(556) + d;
-            ClientSize = new Size(ClientSize.Width, G.S(590) + d);
+            foreach (var kv in abajo) kv.Key.Top = kv.Value + d;
+            ClientSize = new Size(ClientSize.Width, G.S(688) + d);
             ResumeLayout();
         }
 
@@ -863,9 +969,15 @@ namespace Brillo
             {
                 var fw = typeof(NotifyIcon).GetField("window", BindingFlags.NonPublic | BindingFlags.Instance);
                 var fi = typeof(NotifyIcon).GetField("id", BindingFlags.NonPublic | BindingFlags.Instance);
-                if (fw == null || fi == null) return;
-                trayHwnd = ((NativeWindow)fw.GetValue(tray)).Handle;
-                trayId = (uint)(int)fi.GetValue(tray);
+                if (fw != null && fi != null)
+                {
+                    trayHwnd = ((NativeWindow)fw.GetValue(tray)).Handle;
+                    trayId = (uint)(int)fi.GetValue(tray);
+                }
+            }
+            catch { }
+            try
+            {
                 hookProc = RuedaHook; // guardamos la referencia para que el GC no la libere
                 hook = Native.SetWindowsHookEx(14 /* WH_MOUSE_LL */, hookProc, Native.GetModuleHandle(null), 0);
             }
@@ -874,7 +986,36 @@ namespace Brillo
 
         IntPtr RuedaHook(int n, IntPtr w, IntPtr l)
         {
-            if (n >= 0 && w.ToInt64() == 0x020A /* WM_MOUSEWHEEL */)
+            if (n >= 0 && (apagada || soltarPendiente != 0))
+            {
+                int msg = (int)w.ToInt64();
+                var info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(l, typeof(Native.MSLLHOOKSTRUCT));
+                bool inyectado = (info.flags & 1) != 0; // LLMHF_INJECTED: lo generamos nosotros para despertar
+                if (!inyectado)
+                {
+                    if (soltarPendiente != 0 && msg == soltarPendiente) { soltarPendiente = 0; return new IntPtr(1); }
+                    if (apagada)
+                    {
+                        int soltar = 0;
+                        switch (msg)
+                        {
+                            case 0x0201: soltar = 0x0202; break; // izquierdo
+                            case 0x0204: soltar = 0x0205; break; // derecho
+                            case 0x0207: soltar = 0x0208; break; // central
+                            case 0x020B: soltar = 0x020C; break; // laterales
+                        }
+                        if (soltar != 0)
+                        {
+                            // Clic: despierta la pantalla sin que el clic llegue a ninguna ventana
+                            soltarPendiente = soltar;
+                            apagada = false;
+                            BeginInvoke((MethodInvoker)Despertar);
+                        }
+                        return new IntPtr(1); // movimiento, rueda o clic: no pasan
+                    }
+                }
+            }
+            if (n >= 0 && w.ToInt64() == 0x020A /* WM_MOUSEWHEEL */ && trayHwnd != IntPtr.Zero)
             {
                 try
                 {
@@ -895,6 +1036,91 @@ namespace Brillo
             return Native.CallNextHookEx(hook, n, w, l);
         }
 
+        // ---- Teclado: cualquier tecla sale del modo "apagada" (la propia tecla enciende la pantalla)
+        void InstalarTeclado()
+        {
+            try
+            {
+                hookTecladoProc = TecladoHook;
+                hookTeclado = Native.SetWindowsHookEx(13 /* WH_KEYBOARD_LL */, hookTecladoProc, Native.GetModuleHandle(null), 0);
+            }
+            catch { }
+        }
+
+        IntPtr TecladoHook(int n, IntPtr w, IntPtr l)
+        {
+            if (n >= 0 && apagada)
+            {
+                long msg = w.ToInt64();
+                if (msg == 0x0100 || msg == 0x0104) // WM_KEYDOWN / WM_SYSKEYDOWN
+                {
+                    apagada = false;
+                    BeginInvoke((MethodInvoker)QuitarCortinas);
+                }
+            }
+            return Native.CallNextHookEx(hookTeclado, n, w, l);
+        }
+
+        void Despertar()
+        {
+            QuitarCortinas();
+            // Un movimiento mínimo inyectado (ida y vuelta) enciende la pantalla
+            Native.mouse_event(0x0001 /* MOUSEEVENTF_MOVE */, 1, 0, 0, UIntPtr.Zero);
+            Native.mouse_event(0x0001, -1, 0, 0, UIntPtr.Zero);
+            Native.PostMessage(Native.HWND_BROADCAST, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_MONITORPOWER), new IntPtr(-1));
+        }
+
+        // ---- Apagar por inactividad
+        void PonerUnidad(bool horas)
+        {
+            unidadHoras = horas;
+            pMin.Seleccionado = !horas;
+            pHoras.Seleccionado = horas;
+        }
+
+        void ComprobarInactividad()
+        {
+            if (!chkInactividad.Checked) { yaApagadaPorInactividad = false; return; }
+            uint limite = (uint)numInactividad.Value * (unidadHoras ? 3600000u : 60000u);
+            uint inactivo = Native.MsInactivo();
+            if (chkRespetar.Checked)
+            {
+                uint ahora = Native.GetTickCount();
+                if (Native.PantallaOcupada()) ultimaOcupacion = ahora;
+                // el vídeo cuenta como actividad: el contador empieza cuando termina
+                if (ultimaOcupacion != 0) inactivo = Math.Min(inactivo, unchecked(ahora - ultimaOcupacion));
+            }
+            if (inactivo < limite) { yaApagadaPorInactividad = false; return; }
+            if (!yaApagadaPorInactividad && !apagada)
+            {
+                yaApagadaPorInactividad = true;
+                ApagarYa();
+            }
+        }
+
+        void CargarInactividad()
+        {
+            bool on = false, soloClic = true, horas = false, respetar = true; int valor = 15;
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(REG))
+                    if (k != null)
+                    {
+                        on = Convert.ToInt32(k.GetValue("Inactividad", 0)) == 1;
+                        valor = Convert.ToInt32(k.GetValue("InactividadValor", 15));
+                        horas = Convert.ToInt32(k.GetValue("InactividadHoras", 0)) == 1;
+                        soloClic = Convert.ToInt32(k.GetValue("SoloClic", 1)) == 1;
+                        respetar = Convert.ToInt32(k.GetValue("RespetarVideo", 1)) == 1;
+                    }
+            }
+            catch { }
+            numInactividad.Value = Math.Max(1, Math.Min(999, valor));
+            PonerUnidad(horas);
+            chkInactividad.Checked = on;
+            chkSoloClic.Checked = soloClic;
+            chkRespetar.Checked = respetar;
+        }
+
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
@@ -907,6 +1133,48 @@ namespace Brillo
                 DwmSetWindowAttribute(Handle, 34, ref borde, 4);                         // color del borde (Win11)
             }
             catch { }
+            try { Native.RegisterPowerSettingNotification(Handle, ref Native.GUID_CONSOLE_DISPLAY_STATE, 0); } catch { }
+        }
+
+        // Windows avisa cuando la pantalla se enciende o se apaga. Si se enciende sola (por mover
+        // el ratón) mientras la tenemos "apagada", la volvemos a apagar.
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0218 /* WM_POWERBROADCAST */ && m.WParam.ToInt64() == 0x8013 /* PBT_POWERSETTINGCHANGE */)
+            {
+                try
+                {
+                    int estado = Marshal.ReadInt32(m.LParam, 20); // POWERBROADCAST_SETTING.Data: 0 apagada, 1 encendida, 2 atenuada
+                    if (estado == 1 && apagada)
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            if (apagada)
+                                Native.PostMessage(Native.HWND_BROADCAST, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_MONITORPOWER), new IntPtr(2));
+                        });
+                }
+                catch { }
+            }
+            base.WndProc(ref m);
+        }
+
+        void PonerCortinas()
+        {
+            QuitarCortinas();
+            foreach (var sc in Screen.AllScreens)
+            {
+                var c = new Cortina(sc.Bounds);
+                c.Show();
+                cortinas.Add(c);
+            }
+            Cursor.Hide();
+        }
+
+        void QuitarCortinas()
+        {
+            if (cortinas.Count == 0) return;
+            foreach (var c in cortinas) { c.Close(); c.Dispose(); }
+            cortinas.Clear();
+            Cursor.Show();
         }
 
         void MarcarPreset()
@@ -1010,9 +1278,17 @@ namespace Brillo
             t.Tick += delegate
             {
                 t.Stop(); t.Dispose();
-                Native.PostMessage(Native.HWND_BROADCAST, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_MONITORPOWER), new IntPtr(2));
+                ApagarYa();
             };
             t.Start();
+        }
+
+        void ApagarYa()
+        {
+            apagada = chkSoloClic.Checked;
+            soltarPendiente = 0;
+            if (apagada) PonerCortinas();
+            Native.PostMessage(Native.HWND_BROADCAST, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_MONITORPOWER), new IntPtr(2));
         }
 
         void Mostrar()
@@ -1032,6 +1308,11 @@ namespace Brillo
                     k.SetValue("Filtro", filtro);
                     k.SetValue("Intensidad", sliderFiltro.Value);
                     k.SetValue("R", Filtros.Rgb[0]); k.SetValue("G", Filtros.Rgb[1]); k.SetValue("B", Filtros.Rgb[2]);
+                    k.SetValue("Inactividad", chkInactividad.Checked ? 1 : 0);
+                    k.SetValue("InactividadValor", (int)numInactividad.Value);
+                    k.SetValue("InactividadHoras", unidadHoras ? 1 : 0);
+                    k.SetValue("SoloClic", chkSoloClic.Checked ? 1 : 0);
+                    k.SetValue("RespetarVideo", chkRespetar.Checked ? 1 : 0);
                 }
             }
             catch { }

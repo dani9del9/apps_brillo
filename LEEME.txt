@@ -24,6 +24,15 @@ Filtros de color (tambien desde el menu de la bandeja -> Filtro)
 - El slider de debajo regula la intensidad. Funcionan con HDR y en todas las pantallas a la vez.
 - No pueden usarse a la vez que la Lupa de Windows. Al salir de la app se quitan.
 
+Apagado de pantalla
+- "Apagar pantalla tras X min/horas": apaga la pantalla cuando llevas ese tiempo sin tocar raton ni teclado.
+- "Encender solo con clic o tecla": con la pantalla apagada por la app, mover el raton no la enciende.
+  El clic que la enciende no llega a ninguna ventana (no hace clic en nada); la tecla si se escribe.
+  Si Windows la enciende igualmente al mover el raton, la app la vuelve a apagar al momento y,
+  mientras tanto, cubre las pantallas de negro.
+- "No apagar con video o pantalla completa": si hay un video reproduciendose (o una app/juego a
+  pantalla completa) no cuenta como inactividad; el tiempo empieza a contar cuando termina.
+
 Extras
 - Rueda del raton sobre el icono de la bandeja: sube/baja el brillo de 5 en 5 sin abrir la ventana.
 - Interruptor "Iniciar con Windows": arranca minimizado en la bandeja al encender el PC.
