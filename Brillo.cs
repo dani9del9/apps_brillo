@@ -21,7 +21,16 @@ namespace Brillo
             bool nuevo;
             using (Mutex m = new Mutex(true, "Brillo_dmena_unica_instancia", out nuevo))
             {
-                if (!nuevo) { MessageBox.Show("Brillo ya está abierto (mira en la bandeja del sistema).", "Brillo"); return; }
+                if (!nuevo)
+                {
+                    bool esperar = Array.IndexOf(args, "--reinicio") >= 0, conseguido = false;
+                    if (esperar)
+                    {
+                        try { conseguido = m.WaitOne(8000); }
+                        catch (AbandonedMutexException) { conseguido = true; }
+                    }
+                    if (!conseguido) { MessageBox.Show("Brillo ya está abierto (mira en la bandeja del sistema).", "Brillo"); return; }
+                }
                 try { Native.SetProcessDPIAware(); } catch { }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -50,6 +59,26 @@ namespace Brillo
             public IntPtr hPhysicalMonitor;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
         }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct MONITORINFOEX
+        {
+            public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX info);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplayDevices(string device, uint index, ref DISPLAY_DEVICE dd, uint flags);
+
         [DllImport("dxva2.dll")] public static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
         [DllImport("dxva2.dll")] public static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint size, [Out] PHYSICAL_MONITOR[] arr);
         [DllImport("dxva2.dll")] public static extern bool GetMonitorBrightness(IntPtr h, out uint min, out uint cur, out uint max);
@@ -129,6 +158,7 @@ namespace Brillo
     interface IControl
     {
         string Nombre { get; }
+        string Dispositivo { get; }   // \\.\DISPLAYn de la pantalla a la que pertenece
         int Leer();            // -1 si no se puede leer
         bool Poner(int pct);   // 0..100
     }
@@ -137,6 +167,34 @@ namespace Brillo
     class ControlWmi : IControl
     {
         public string Nombre { get { return "Pantalla integrada (WMI)"; } }
+        public string Dispositivo { get; set; }
+
+        public ControlWmi() { Dispositivo = BuscarPantalla(); }
+
+        // Empareja el id de hardware del panel (p. ej. BOE0812) con el monitor de cada pantalla de Windows
+        static string BuscarPantalla()
+        {
+            try
+            {
+                string hwid = null;
+                using (var s = new ManagementObjectSearcher("root\\WMI", "SELECT InstanceName FROM WmiMonitorBrightness"))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        var partes = Convert.ToString(o["InstanceName"]).Split('\\');
+                        if (partes.Length > 1) { hwid = partes[1]; break; }
+                    }
+                if (string.IsNullOrEmpty(hwid)) return "";
+                foreach (var sc in Screen.AllScreens)
+                    for (uint i = 0; i < 4; i++)
+                    {
+                        var dd = new Native.DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE)) };
+                        if (!Native.EnumDisplayDevices(sc.DeviceName, i, ref dd, 0)) break;
+                        if (dd.DeviceID != null && dd.DeviceID.IndexOf("\\" + hwid + "\\", StringComparison.OrdinalIgnoreCase) >= 0) return sc.DeviceName;
+                    }
+            }
+            catch { }
+            return "";
+        }
 
         public static bool Disponible()
         {
@@ -179,10 +237,11 @@ namespace Brillo
     // Monitor externo con DDC/CI
     class ControlDdc : IControl
     {
-        IntPtr h; uint min, max; string nombre;
-        ControlDdc(IntPtr h, uint min, uint max, string desc)
+        IntPtr h; uint min, max; string nombre, dispositivo;
+        public string Dispositivo { get { return dispositivo; } }
+        ControlDdc(IntPtr h, uint min, uint max, string desc, string dispositivo)
         {
-            this.h = h; this.min = min; this.max = max;
+            this.h = h; this.min = min; this.max = max; this.dispositivo = dispositivo;
             nombre = string.IsNullOrEmpty(desc) ? "Monitor externo (DDC/CI)" : desc + " (DDC/CI)";
         }
         public string Nombre { get { return nombre; } }
@@ -209,6 +268,8 @@ namespace Brillo
             Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr hm, IntPtr dc, ref Native.RECT rc, IntPtr d) { handles.Add(hm); return true; }, IntPtr.Zero);
             foreach (IntPtr hm in handles)
             {
+                var mi = new Native.MONITORINFOEX { cbSize = Marshal.SizeOf(typeof(Native.MONITORINFOEX)) };
+                string disp = Native.GetMonitorInfo(hm, ref mi) ? mi.szDevice : "";
                 uint n;
                 if (!Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) || n == 0) continue;
                 var arr = new Native.PHYSICAL_MONITOR[n];
@@ -217,7 +278,7 @@ namespace Brillo
                 {
                     uint mn, cur, mx;
                     if (Native.GetMonitorBrightness(pm.hPhysicalMonitor, out mn, out cur, out mx) && mx > mn)
-                        lista.Add(new ControlDdc(pm.hPhysicalMonitor, mn, mx, pm.szPhysicalMonitorDescription));
+                        lista.Add(new ControlDdc(pm.hPhysicalMonitor, mn, mx, pm.szPhysicalMonitorDescription, disp));
                     else
                         Native.DestroyPhysicalMonitor(pm.hPhysicalMonitor);
                 }
@@ -232,6 +293,7 @@ namespace Brillo
         string dispositivo; int ultimo = 100;
         public int LimiteAplicado = 100; // lo que Windows dejó aplicar realmente
         public ControlGamma(string dispositivo) { this.dispositivo = dispositivo; }
+        public string Dispositivo { get { return dispositivo; } }
         public string Nombre { get { return dispositivo.Replace("\\\\.\\", "") + " (software)"; } }
         public int Leer() { return ultimo; }
 
@@ -567,7 +629,9 @@ namespace Brillo
                 using (var pen = new Pen(borde, 1f)) g.DrawPath(pen, path);
             }
 
-            Size ts = TextRenderer.MeasureText(Text, Font);
+            // Medimos sin el relleno que añade TextRenderer por defecto, para centrar de verdad
+            const TextFormatFlags fmt = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+            Size ts = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), fmt);
             int icono = IconoPower ? G.S(16) + G.S(8) : 0;
             int x0 = (Width - ts.Width - icono) / 2;
             if (IconoPower)
@@ -579,8 +643,8 @@ namespace Brillo
                     g.DrawLine(pen, cx, cy - s * 0.5f, cx, cy - s * 0.05f);
                 }
             }
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(x0 + icono, 0, ts.Width, Height), texto,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(x0 + icono, 0, ts.Width + 2, Height), texto,
+                fmt | TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
         }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -693,6 +757,14 @@ namespace Brillo
         volatile bool apagada;          // pantalla apagada por la app: el ratón no la enciende
         bool yaApagadaPorInactividad;
         Interruptor chkRespetar;
+        Pildora btnReiniciar;
+        string seleccion;                                  // null = todas las pantallas
+        Dictionary<string, int> valores = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        List<Pildora> pPantallas = new List<Pildora>();
+        ToolTip tips = new ToolTip();
+        string clavePantallas = "";
+        bool sinAplicar;
+        int margen, anchoUtil;
         uint ultimaOcupacion;                 // GetTickCount de la última vez que había vídeo / pantalla completa
         List<Cortina> cortinas = new List<Cortina>();
         int soltarPendiente;            // mensaje "botón soltado" que hay que tragarse tras el clic que despierta
@@ -740,12 +812,13 @@ namespace Brillo
             Icon = CrearIcono();
 
             int m = S(24), ancho = S(440) - 2 * m;
+            margen = m; anchoUtil = ancho;
 
             cabecera = new Cabecera { Bounds = new Rectangle(m - S(6), S(16), ancho + S(6), S(86)) };
             Controls.Add(cabecera);
 
             slider = new GoldSlider { Bounds = new Rectangle(m - S(10), S(112), ancho + S(20), S(44)) };
-            slider.ValueChanged += delegate { cabecera.Value = slider.Value; MarcarPreset(); debounce.Stop(); debounce.Start(); };
+            slider.ValueChanged += delegate { cabecera.Value = slider.Value; MarcarPreset(); if (!sinAplicar) { debounce.Stop(); debounce.Start(); } };
             Controls.Add(slider);
 
             int gap = S(8), pw = (ancho - gap * (presets.Length - 1)) / presets.Length;
@@ -833,10 +906,14 @@ namespace Brillo
 
             lblInfo = new Label { ForeColor = G.Tenue, BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(622), ancho, S(32)) };
             Controls.Add(lblInfo);
-            lblAviso = new Label { ForeColor = Color.FromArgb(255, 160, 120), BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(654), ancho, S(32)) };
+            lblAviso = new Label { ForeColor = Color.FromArgb(255, 160, 120), BackColor = G.Fondo, Font = new Font("Segoe UI", 8.5f), Bounds = new Rectangle(m, S(654), ancho - S(112), S(32)) };
             Controls.Add(lblAviso);
+            btnReiniciar = new Pildora("Reiniciar app") { Bounds = new Rectangle(m + ancho - S(104), S(656), S(104), S(28)), Visible = false };
+            btnReiniciar.Font = new Font("Segoe UI Semibold", 9f);
+            btnReiniciar.Click += delegate { Reiniciar(); };
+            Controls.Add(btnReiniciar);
 
-            foreach (Control c in new Control[] { sep2, chkSoftware, chkInicio, chkSoloClic, chkInactividad, numInactividad, pMin, pHoras, chkRespetar, lblInfo, lblAviso })
+            foreach (Control c in new Control[] { sep2, chkSoftware, chkInicio, chkSoloClic, chkInactividad, numInactividad, pMin, pHoras, chkRespetar, lblInfo, lblAviso, btnReiniciar })
                 abajo.Add(new KeyValuePair<Control, int>(c, c.Top));
 
             timerInactividad = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -866,6 +943,7 @@ namespace Brillo
             ((ToolStripDropDownMenu)sub.DropDown).ShowImageMargin = false;
             menu.Items.Add(sub);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Reiniciar app", null, delegate { Reiniciar(); });
             menu.Items.Add("Salir", null, delegate { saliendo = true; Close(); });
             foreach (ToolStripItem it in menu.Items) it.ForeColor = G.Texto;
             tray = new NotifyIcon { Icon = Icon, Text = "Brillo", Visible = true, ContextMenuStrip = menu };
@@ -1140,11 +1218,15 @@ namespace Brillo
         // el ratón) mientras la tenemos "apagada", la volvemos a apagar.
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x007E /* WM_DISPLAYCHANGE: se ha conectado/desconectado un monitor */ && iniciado)
+                BeginInvoke((MethodInvoker)RedetectarEnUnRato);
             if (m.Msg == 0x0218 /* WM_POWERBROADCAST */ && m.WParam.ToInt64() == 0x8013 /* PBT_POWERSETTINGCHANGE */)
             {
                 try
                 {
                     int estado = Marshal.ReadInt32(m.LParam, 20); // POWERBROADCAST_SETTING.Data: 0 apagada, 1 encendida, 2 atenuada
+                    if (estado == 1 && !apagada && iniciado)
+                        BeginInvoke((MethodInvoker)RedetectarEnUnRato);
                     if (estado == 1 && apagada)
                         BeginInvoke((MethodInvoker)delegate
                         {
@@ -1187,7 +1269,8 @@ namespace Brillo
             Cursor = Cursors.WaitCursor;
             if (ControlWmi.Disponible()) hardware.Add(new ControlWmi());
             foreach (var d in ControlDdc.Detectar()) hardware.Add(d);
-            foreach (var s in Screen.AllScreens) gamma.Add(new ControlGamma(s.DeviceName));
+            AsignarWmi();
+            ActualizarPantallas();
             Cursor = Cursors.Default;
 
             bool soft = false;
@@ -1219,7 +1302,14 @@ namespace Brillo
             PonerFiltro(Math.Max(0, Math.Min(Filtros.Nombres.Length - 1, f)));
 
             int actual = -1;
-            if (!soft) foreach (var c in hardware) { actual = c.Leer(); if (actual >= 0) break; }
+            if (!soft)
+                foreach (var c in hardware)
+                {
+                    int v = c.Leer();
+                    if (v < 0) continue;
+                    valores[c.Dispositivo] = v;
+                    if (actual < 0 || (Screen.PrimaryScreen != null && string.Equals(c.Dispositivo, Screen.PrimaryScreen.DeviceName, StringComparison.OrdinalIgnoreCase))) actual = v;
+                }
             if (actual < 0) actual = 100;
             slider.Value = Math.Max(0, Math.Min(100, actual));
             cabecera.Value = slider.Value;
@@ -1239,14 +1329,14 @@ namespace Brillo
             }
             else
             {
-                foreach (var g in gamma) g.Restaurar();
+                foreach (var g in gamma) if (TieneHardware(g.Dispositivo)) g.Restaurar();
                 foreach (var c in hardware) nombres.Add(c.Nombre);
+                foreach (var g in gamma) if (!TieneHardware(g.Dispositivo)) nombres.Add(g.Nombre); // sin DDC/CI: por software
             }
             lblInfo.Text = nombres.Count == 0
                 ? "No se ha detectado ninguna pantalla con control de brillo por hardware. Activa la atenuación por software."
                 : "Controlando: " + string.Join(", ", nombres.ToArray());
-            int n = chkSoftware.Checked ? gamma.Count : hardware.Count;
-            cabecera.Subtitulo = n == 1 ? "1 pantalla" : n + " pantallas";
+            cabecera.Subtitulo = pPantallas.Count > 0 ? "" : "1 pantalla";
             cabecera.Invalidate();
             lblAviso.Text = "";
             if (iniciado) Aplicar(slider.Value);
@@ -1255,20 +1345,209 @@ namespace Brillo
         void Aplicar(int pct)
         {
             lblAviso.Text = "";
+            btnReiniciar.Visible = false;
+            foreach (var g in gamma) if (EnObjetivo(g.Dispositivo)) valores[g.Dispositivo] = pct;
             if (chkSoftware.Checked)
             {
                 int limite = 0;
-                foreach (var g in gamma) { g.Poner(pct); limite = Math.Max(limite, g.LimiteAplicado); }
+                foreach (var g in gamma) if (EnObjetivo(g.Dispositivo)) { g.Poner(pct); limite = Math.Max(limite, g.LimiteAplicado); }
                 if (limite > pct)
                     lblAviso.Text = string.Format("Windows limita la atenuación por software al {0}%. Ejecuta desbloquear_gamma.reg y reinicia para bajar más.", limite);
             }
             else
             {
-                int fallos = 0;
-                foreach (var c in hardware) if (!c.Poner(pct)) fallos++;
-                if (fallos > 0) lblAviso.Text = "Alguna pantalla no ha aceptado el cambio (¿DDC/CI desactivado en el menú del monitor?).";
+                var fallidas = PonerHardware(pct);
+                if (fallidas.Count > 0)
+                {
+                    // Puede que Windows haya renovado la conexión con el monitor (tras apagarlo,
+                    // suspender o reconectar): volvemos a detectarlo y reintentamos
+                    RedetectarHardware();
+                    fallidas = PonerHardware(pct);
+                }
+                // Pantallas sin control por hardware: atenuación por software
+                foreach (var g in gamma) if (EnObjetivo(g.Dispositivo) && !TieneHardware(g.Dispositivo)) g.Poner(pct);
+                if (fallidas.Count > 0)
+                {
+                    lblAviso.Text = "No ha aceptado el cambio: " + string.Join(", ", fallidas.ToArray()) + ".";
+                    btnReiniciar.Visible = true;
+                }
             }
             tray.Text = "Brillo: " + pct + "%";
+        }
+
+        // ---- Varias pantallas
+        bool EnObjetivo(string disp)
+        {
+            return seleccion == null || string.Equals(disp, seleccion, StringComparison.OrdinalIgnoreCase);
+        }
+
+        bool TieneHardware(string disp)
+        {
+            foreach (var c in hardware) if (string.Equals(c.Dispositivo, disp, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // Si no se ha podido emparejar la pantalla del portátil, se asigna a una pantalla sin DDC/CI (o a la principal)
+        void AsignarWmi()
+        {
+            foreach (var c in hardware)
+            {
+                var w = c as ControlWmi;
+                if (w == null) continue;
+                bool existe = false;
+                foreach (var sc in Screen.AllScreens) if (string.Equals(sc.DeviceName, w.Dispositivo, StringComparison.OrdinalIgnoreCase)) existe = true;
+                if (existe) continue;
+                w.Dispositivo = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.DeviceName : "";
+                foreach (var sc in Screen.AllScreens)
+                {
+                    bool conDdc = false;
+                    foreach (var h in hardware) if (h is ControlDdc && string.Equals(h.Dispositivo, sc.DeviceName, StringComparison.OrdinalIgnoreCase)) conDdc = true;
+                    if (!conDdc) { w.Dispositivo = sc.DeviceName; break; }
+                }
+            }
+        }
+
+        static int NumeroPantalla(string disp)
+        {
+            string digitos = "";
+            foreach (char ch in disp) if (char.IsDigit(ch)) digitos += ch;
+            int n;
+            return int.TryParse(digitos, out n) ? n : 0;
+        }
+
+        // Reconstruye el selector y la lista de atenuación por software si han cambiado las pantallas
+        void ActualizarPantallas()
+        {
+            var pantallas = new List<Screen>(Screen.AllScreens);
+            pantallas.Sort(delegate (Screen a, Screen b) { return NumeroPantalla(a.DeviceName).CompareTo(NumeroPantalla(b.DeviceName)); });
+            var nombres = new List<string>();
+            foreach (var sc in pantallas) nombres.Add(sc.DeviceName);
+            string clave = string.Join("|", nombres.ToArray());
+            if (clave == clavePantallas) return;
+            clavePantallas = clave;
+
+            gamma.Clear();
+            foreach (var sc in pantallas) gamma.Add(new ControlGamma(sc.DeviceName));
+
+            foreach (var p in pPantallas) { Controls.Remove(p); p.Dispose(); }
+            pPantallas.Clear();
+            if (seleccion != null && !nombres.Contains(seleccion)) seleccion = null;
+            if (pantallas.Count > 1)
+            {
+                Func<float, int> S = G.S;
+                int alto = S(26), gap = S(6), x = margen + anchoUtil;
+                var lista = new List<KeyValuePair<string, string>>();
+                lista.Add(new KeyValuePair<string, string>(null, "Todas"));
+                foreach (var sc in pantallas) lista.Add(new KeyValuePair<string, string>(sc.DeviceName, NumeroPantalla(sc.DeviceName).ToString()));
+                for (int i = lista.Count - 1; i >= 0; i--)
+                {
+                    string disp = lista[i].Key;
+                    int w = disp == null ? S(58) : S(34);
+                    x -= w;
+                    var p = new Pildora(lista[i].Value) { Bounds = new Rectangle(x, S(22), w, alto) };
+                    p.Font = new Font("Segoe UI Semibold", 9f);
+                    p.Click += delegate { Seleccionar(disp); };
+                    tips.SetToolTip(p, disp == null ? "Todas las pantallas" : DescribirPantalla(disp));
+                    Controls.Add(p);
+                    p.BringToFront();
+                    pPantallas.Insert(0, p);
+                    x -= gap;
+                }
+            }
+            MarcarPantalla();
+            cabecera.Subtitulo = pPantallas.Count > 0 ? "" : "1 pantalla";
+            cabecera.Invalidate();
+        }
+
+        string DescribirPantalla(string disp)
+        {
+            string txt = "Pantalla " + NumeroPantalla(disp);
+            foreach (var c in hardware)
+                if (string.Equals(c.Dispositivo, disp, StringComparison.OrdinalIgnoreCase)) { txt += " · " + c.Nombre; break; }
+            foreach (var sc in Screen.AllScreens)
+                if (sc.Primary && string.Equals(sc.DeviceName, disp, StringComparison.OrdinalIgnoreCase)) txt += " (principal)";
+            return txt;
+        }
+
+        void MarcarPantalla()
+        {
+            for (int i = 0; i < pPantallas.Count; i++)
+            {
+                string disp = i == 0 ? null : gamma[i - 1].Dispositivo;
+                pPantallas[i].Seleccionado = disp == seleccion;
+            }
+        }
+
+        void Seleccionar(string disp)
+        {
+            seleccion = disp;
+            MarcarPantalla();
+            int v;
+            if (disp != null && valores.TryGetValue(disp, out v))
+            {
+                sinAplicar = true;
+                slider.Value = v;
+                sinAplicar = false;
+                cabecera.Value = v;
+            }
+            slider.Focus();
+        }
+
+        // Cierra la app limpiamente (guarda ajustes, quita filtros) y la vuelve a abrir
+        void Reiniciar()
+        {
+            bool visible = Visible;
+            saliendo = true;
+            Close();
+            try
+            {
+                System.Diagnostics.Process.Start(Application.ExecutablePath, "--reinicio" + (visible ? "" : " --bandeja"));
+            }
+            catch { }
+        }
+
+        // Envía el brillo a cada pantalla; si una falla, reintenta una vez (DDC/CI a veces está ocupado)
+        List<string> PonerHardware(int pct)
+        {
+            var fallidas = new List<string>();
+            foreach (var c in hardware)
+            {
+                if (!EnObjetivo(c.Dispositivo)) continue;
+                if (c.Poner(pct)) continue;
+                Thread.Sleep(80);
+                if (!c.Poner(pct)) fallidas.Add(c.Nombre);
+            }
+            return fallidas;
+        }
+
+        void RedetectarHardware()
+        {
+            foreach (var c in hardware) { var d = c as ControlDdc; if (d != null) d.Liberar(); }
+            hardware.Clear();
+            if (ControlWmi.Disponible()) hardware.Add(new ControlWmi());
+            foreach (var d in ControlDdc.Detectar()) hardware.Add(d);
+            AsignarWmi();
+            ActualizarPantallas();
+            if (!chkSoftware.Checked)
+            {
+                var nombres = new List<string>();
+                foreach (var c in hardware) nombres.Add(c.Nombre);
+                lblInfo.Text = nombres.Count == 0 ? "No se ha detectado ninguna pantalla con control de brillo por hardware." : "Controlando: " + string.Join(", ", nombres.ToArray());
+            }
+        }
+
+        // Tras encender la pantalla o conectar/desconectar un monitor, esperamos a que el monitor
+        // esté listo y volvemos a detectarlo
+        System.Windows.Forms.Timer timerRedetectar;
+        void RedetectarEnUnRato()
+        {
+            if (timerRedetectar == null)
+            {
+                timerRedetectar = new System.Windows.Forms.Timer { Interval = 2500 };
+                timerRedetectar.Tick += delegate { timerRedetectar.Stop(); RedetectarHardware(); };
+            }
+            timerRedetectar.Stop();
+            timerRedetectar.Start();
         }
 
         void ApagarPantalla()

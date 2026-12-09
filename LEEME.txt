@@ -10,6 +10,12 @@ Uso
 - Al cerrar la ventana se queda en la bandeja del sistema (icono de sol).
   Clic derecho en el icono -> brillos rapidos, apagar pantalla o Salir.
 
+Varias pantallas
+- Con mas de un monitor aparece arriba a la derecha el selector "Todas | 1 | 2 ...". El slider, los
+  botones y la rueda de la bandeja actuan sobre la pantalla elegida. Cada pantalla recuerda su brillo.
+- Los numeros son los mismos que Windows (Configuracion > Pantalla > Identificar).
+- El apagado de pantalla y los filtros de color se aplican siempre a todas.
+
 Como cambia el brillo
 - Portatil: brillo real de la pantalla integrada (WMI).
 - Monitores externos: brillo real por DDC/CI (activalo en el menu OSD del monitor si no responde).
