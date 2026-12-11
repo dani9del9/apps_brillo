@@ -14,7 +14,13 @@ Varias pantallas
 - Con mas de un monitor aparece arriba a la derecha el selector "Todas | 1 | 2 ...". El slider, los
   botones y la rueda de la bandeja actuan sobre la pantalla elegida. Cada pantalla recuerda su brillo.
 - Los numeros son los mismos que Windows (Configuracion > Pantalla > Identificar).
-- El apagado de pantalla y los filtros de color se aplican siempre a todas.
+- Los filtros tambien van por pantalla: elige la pantalla arriba y luego el filtro.
+  Calido, Invertido y Personalizado se pueden poner en una sola pantalla; Grises y Sepia solo en
+  "Todas" (Windows no permite hacerlos en una pantalla suelta).
+- Si todas las pantallas llevan el mismo filtro se usa el filtro de Windows (mejor calidad, va con HDR).
+  Si son distintos, cada pantalla usa su rampa de color: no funciona con HDR y, sin desbloquear_gamma.reg,
+  Windows puede suavizar los filtros mas fuertes.
+- El apagado de pantalla se aplica siempre a todas.
 
 Como cambia el brillo
 - Portatil: brillo real de la pantalla integrada (WMI).

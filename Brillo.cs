@@ -290,44 +290,99 @@ namespace Brillo
     // Atenuación por software (rampa gamma) para cualquier pantalla
     class ControlGamma : IControl
     {
-        string dispositivo; int ultimo = 100;
-        public int LimiteAplicado = 100; // lo que Windows dejó aplicar realmente
+        string dispositivo;
+        int brillo = 100;
+        float fr = 1, fg = 1, fb = 1; bool finv;      // filtro de color de esta pantalla
+        public int LimiteAplicado = 100;              // brillo que Windows dejó aplicar realmente
+        public bool FiltroRecortado;                  // Windows no dejó aplicar el filtro completo
         public ControlGamma(string dispositivo) { this.dispositivo = dispositivo; }
         public string Dispositivo { get { return dispositivo; } }
         public string Nombre { get { return dispositivo.Replace("\\\\.\\", "") + " (software)"; } }
-        public int Leer() { return ultimo; }
+        public int Leer() { return brillo; }
 
-        public bool Poner(int pct)
+        public bool Poner(int pct) { brillo = pct; return Refrescar(); }
+
+        public void PonerFiltro(float r, float g, float b, bool invertir)
         {
-            ultimo = pct;
-            // Windows rechaza rampas demasiado oscuras si no se desbloquea en el registro.
-            // Probamos el valor pedido y, si falla, vamos subiendo hasta que lo acepte.
-            for (int p = Math.Max(pct, 5); p <= 100; p += 5)
+            if (r == fr && g == fg && b == fb && invertir == finv) return;
+            fr = r; fg = g; fb = b; finv = invertir;
+            Refrescar();
+        }
+
+        // Quita el brillo por software (deja el filtro)
+        public void Restaurar() { brillo = 100; Refrescar(); }
+
+        // Todo a la normalidad (al salir de la app)
+        public void Identidad() { brillo = 100; fr = fg = fb = 1; finv = false; Aplicar(1.0, 1, 1, 1, false); }
+
+        // Windows rechaza rampas muy extremas si no se desbloquea en el registro: si falla,
+        // primero subimos el brillo y después rebajamos la fuerza del filtro hasta que lo acepte.
+        public bool Refrescar()
+        {
+            for (int t = 100; t >= 0; t -= 20)
             {
-                if (Aplicar(p / 100.0)) { LimiteAplicado = p; return true; }
+                float r = 1 + (fr - 1) * t / 100f, g = 1 + (fg - 1) * t / 100f, b = 1 + (fb - 1) * t / 100f;
+                bool inv = finv && t == 100;
+                for (int p = Math.Max(brillo, 5); p <= 100; p += 5)
+                {
+                    if (Aplicar(p / 100.0, r, g, b, inv))
+                    {
+                        LimiteAplicado = p;
+                        FiltroRecortado = t < 100 && (fr != 1 || fg != 1 || fb != 1 || finv);
+                        return true;
+                    }
+                }
             }
             return false;
         }
 
-        public bool Aplicar(double f)
+        bool Aplicar(double f, float r, float g, float b, bool invertir)
         {
             IntPtr dc = Native.CreateDC(null, dispositivo, null, IntPtr.Zero);
             if (dc == IntPtr.Zero) return false;
             try
             {
-                var r = new Native.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                var rampa = new Native.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
                 for (int i = 0; i < 256; i++)
                 {
-                    int v = (int)(i * 256 * f);
-                    if (v > 65535) v = 65535;
-                    r.Red[i] = r.Green[i] = r.Blue[i] = (ushort)v;
+                    double v = (invertir ? 255 - i : i) * 256.0 * f;
+                    rampa.Red[i] = Recortar(v * r);
+                    rampa.Green[i] = Recortar(v * g);
+                    rampa.Blue[i] = Recortar(v * b);
                 }
-                return Native.SetDeviceGammaRamp(dc, ref r);
+                return Native.SetDeviceGammaRamp(dc, ref rampa);
             }
             finally { Native.DeleteDC(dc); }
         }
 
-        public void Restaurar() { Aplicar(1.0); }
+        static ushort Recortar(double v) { return (ushort)Math.Max(0, Math.Min(65535, v)); }
+    }
+
+    // Filtro elegido para una pantalla
+    class EstadoFiltro
+    {
+        public int Tipo, Intensidad = 60, R = 100, G = 80, B = 60;
+        public EstadoFiltro Copia() { return (EstadoFiltro)MemberwiseClone(); }
+        public bool Igual(EstadoFiltro o)
+        {
+            if (o == null || o.Tipo != Tipo) return false;
+            if (Tipo == 0 || Tipo == Filtros.INVERTIDO) return true;
+            if (Tipo == Filtros.PERSONALIZADO) return R == o.R && G == o.G && B == o.B;
+            return Intensidad == o.Intensidad;
+        }
+        public override string ToString() { return string.Format("{0},{1},{2},{3},{4}", Tipo, Intensidad, R, G, B); }
+        public static EstadoFiltro Leer(string txt)
+        {
+            var e = new EstadoFiltro();
+            try
+            {
+                var p = txt.Split(',');
+                e.Tipo = Math.Max(0, Math.Min(Filtros.Nombres.Length - 1, int.Parse(p[0])));
+                e.Intensidad = int.Parse(p[1]); e.R = int.Parse(p[2]); e.G = int.Parse(p[3]); e.B = int.Parse(p[4]);
+            }
+            catch { }
+            return e;
+        }
     }
 
     // ------------------------------------------------------------------ Filtros de color
@@ -335,18 +390,30 @@ namespace Brillo
     {
         public static readonly string[] Nombres = { "Ninguno", "Cálido", "Grises", "Sepia", "Invertido", "Personalizado" };
         public const int INVERTIDO = 4, PERSONALIZADO = 5;
-        public static int[] Rgb = { 100, 80, 60 }; // multiplicadores del filtro personalizado (0..100)
+
+        // Grises y sepia mezclan canales: solo se pueden hacer a pantalla completa (todas las pantallas)
+        public static bool SoloTodas(int tipo) { return tipo == 2 || tipo == 3; }
+
+        // Multiplicadores por canal para hacer el filtro con la rampa gamma de una sola pantalla
+        public static void Multiplicadores(EstadoFiltro e, out float r, out float g, out float b, out bool invertir)
+        {
+            r = g = b = 1; invertir = false;
+            if (e.Tipo == 1) Kelvin(6500 - 4600 * Math.Max(0, Math.Min(100, e.Intensidad)) / 100f, out r, out g, out b);
+            else if (e.Tipo == PERSONALIZADO) { r = e.R / 100f; g = e.G / 100f; b = e.B / 100f; }
+            else if (e.Tipo == INVERTIDO) invertir = true;
+        }
         static bool activo;
 
-        public static bool Aplicar(int tipo, int intensidad)
+        public static bool Aplicar(EstadoFiltro est)
         {
+            int tipo = est.Tipo;
             if (!activo)
             {
                 if (tipo == 0) return true;
                 try { if (!Native.MagInitialize()) return false; } catch { return false; }
                 activo = true;
             }
-            var e = new Native.MAGCOLOREFFECT { m = Matriz(tipo, intensidad) };
+            var e = new Native.MAGCOLOREFFECT { m = Matriz(est) };
             try { return Native.MagSetFullscreenColorEffect(ref e); } catch { return false; }
         }
 
@@ -366,8 +433,9 @@ namespace Brillo
         static float[] Identidad() { var m = new float[25]; for (int i = 0; i < 5; i++) m[i * 5 + i] = 1; return m; }
 
         // Matriz 5x5 por filas: fila = canal de entrada (R,G,B,A,1), columna = canal de salida
-        static float[] Matriz(int tipo, int intensidad)
+        static float[] Matriz(EstadoFiltro est)
         {
+            int tipo = est.Tipo, intensidad = est.Intensidad;
             float f = Math.Max(0, Math.Min(100, intensidad)) / 100f;
             var I = Identidad();
             if (tipo == 0) return I;
@@ -380,7 +448,7 @@ namespace Brillo
             }
             if (tipo == PERSONALIZADO)
             {
-                I[0] = Rgb[0] / 100f; I[6] = Rgb[1] / 100f; I[12] = Rgb[2] / 100f;
+                I[0] = est.R / 100f; I[6] = est.G / 100f; I[12] = est.B / 100f;
                 return I;
             }
             float[] F;
@@ -609,7 +677,8 @@ namespace Brillo
             g.Clear(BackColor);
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             Color fondo, borde, texto;
-            if (seleccionado) { fondo = G.Oro; borde = G.Oro; texto = Color.FromArgb(28, 24, 6); }
+            if (!Enabled) { fondo = G.Fondo; borde = seleccionado ? Color.FromArgb(140, G.Oro) : G.Panel; texto = Color.FromArgb(78, 82, 96); }
+            else if (seleccionado) { fondo = G.Oro; borde = G.Oro; texto = Color.FromArgb(28, 24, 6); }
             else if (Peligro)
             {
                 fondo = pulsado ? Color.FromArgb(110, 40, 50) : hover ? Color.FromArgb(84, 34, 42) : Color.FromArgb(52, 28, 34);
@@ -649,6 +718,7 @@ namespace Brillo
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; pulsado = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnMouseDown(MouseEventArgs e) { pulsado = true; Invalidate(); base.OnMouseDown(e); }
         protected override void OnMouseUp(MouseEventArgs e) { pulsado = false; Invalidate(); base.OnMouseUp(e); }
     }
@@ -782,7 +852,9 @@ namespace Brillo
         GoldSlider[] slidersRgb = new GoldSlider[3];
         Panel sep2;
         Label lblFiltro;
-        int filtro = 0;
+        Dictionary<string, EstadoFiltro> filtros = new Dictionary<string, EstadoFiltro>(StringComparer.OrdinalIgnoreCase);
+        EstadoFiltro filtroBase = new EstadoFiltro();     // para pantallas sin ajuste guardado
+        bool cargandoUI;
         System.Windows.Forms.Timer debounceFiltro;
         int[] presets = { 0, 25, 50, 75, 100 };
         NotifyIcon tray;
@@ -852,10 +924,10 @@ namespace Brillo
             }
             sliderFiltro = new GoldSlider { Bounds = new Rectangle(m - S(10), S(394), ancho + S(20), S(36)) };
             sliderFiltro.Value = 60;
-            sliderFiltro.ValueChanged += delegate { ActualizarEtiquetaFiltro(); debounceFiltro.Stop(); debounceFiltro.Start(); };
+            sliderFiltro.ValueChanged += delegate { CambioSlidersFiltro(); };
             Controls.Add(sliderFiltro);
             debounceFiltro = new System.Windows.Forms.Timer { Interval = 40 };
-            debounceFiltro.Tick += delegate { debounceFiltro.Stop(); AplicarFiltro(); };
+            debounceFiltro.Tick += delegate { debounceFiltro.Stop(); AplicarFiltros(); };
 
             Color[,] cols = { { Color.FromArgb(110, 20, 30), Color.FromArgb(255, 72, 84) },
                               { Color.FromArgb(18, 90, 40), Color.FromArgb(70, 215, 110) },
@@ -865,8 +937,8 @@ namespace Brillo
                 int canal = i;
                 var sl = new GoldSlider { Bounds = new Rectangle(m - S(10), S(394) + i * S(34), ancho + S(20), S(34)), Visible = false };
                 sl.C1 = cols[i, 0]; sl.C2 = cols[i, 1];
-                sl.Value = Filtros.Rgb[i];
-                sl.ValueChanged += delegate { Filtros.Rgb[canal] = slidersRgb[canal].Value; ActualizarEtiquetaFiltro(); debounceFiltro.Stop(); debounceFiltro.Start(); };
+                sl.Value = i == 0 ? 100 : i == 1 ? 80 : 60;
+                sl.ValueChanged += delegate { CambioSlidersFiltro(); };
                 slidersRgb[i] = sl;
                 Controls.Add(sl);
             }
@@ -956,7 +1028,7 @@ namespace Brillo
                 if (!saliendo && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
                 Guardar();
                 Filtros.Quitar();
-                foreach (var g in gamma) g.Restaurar();
+                foreach (var g in gamma) g.Identidad();
                 foreach (var c in hardware) { var d = c as ControlDdc; if (d != null) d.Liberar(); }
                 if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
                 if (hookTeclado != IntPtr.Zero) Native.UnhookWindowsHookEx(hookTeclado);
@@ -982,27 +1054,126 @@ namespace Brillo
             if (ocultoAlInicio) tray.Text = "Brillo: " + slider.Value + "% (rueda para cambiar)";
         }
 
+        // ---- Filtros por pantalla
+        EstadoFiltro EstadoDe(string disp)
+        {
+            EstadoFiltro e;
+            if (!filtros.TryGetValue(disp, out e)) { e = filtroBase.Copia(); filtros[disp] = e; }
+            return e;
+        }
+
+        // Filtro que muestra la interfaz: el de la pantalla elegida, o el común si todas tienen el mismo
+        // (null si con "Todas" cada pantalla tiene uno distinto)
+        EstadoFiltro EstadoUI()
+        {
+            if (seleccion != null) return EstadoDe(seleccion);
+            EstadoFiltro primero = null;
+            foreach (var g in gamma)
+            {
+                var e = EstadoDe(g.Dispositivo);
+                if (primero == null) primero = e;
+                else if (!primero.Igual(e)) return null;
+            }
+            return primero ?? filtroBase;
+        }
+
         void PonerFiltro(int tipo)
         {
-            filtro = tipo;
-            for (int i = 0; i < pFiltros.Count; i++) pFiltros[i].Seleccionado = i == tipo;
+            if (Filtros.SoloTodas(tipo) && seleccion != null) Seleccionar(null); // grises/sepia: siempre todas
+            var e = new EstadoFiltro { Tipo = tipo, Intensidad = sliderFiltro.Value, R = slidersRgb[0].Value, G = slidersRgb[1].Value, B = slidersRgb[2].Value };
+            foreach (var g in gamma)
+            {
+                if (EnObjetivo(g.Dispositivo)) filtros[g.Dispositivo] = e.Copia();
+                else if (Filtros.SoloTodas(EstadoDe(g.Dispositivo).Tipo)) EstadoDe(g.Dispositivo).Tipo = 0; // no puede quedar a medias
+            }
+            filtroBase = e.Copia();
+            SincronizarFiltroUI();
+            AplicarFiltros();
+        }
+
+        void CambioSlidersFiltro()
+        {
+            if (!cargandoUI)
+            {
+                var ui = EstadoUI();
+                if (ui != null)
+                {
+                    var e = ui.Copia();
+                    e.Intensidad = sliderFiltro.Value; e.R = slidersRgb[0].Value; e.G = slidersRgb[1].Value; e.B = slidersRgb[2].Value;
+                    foreach (var g in gamma) if (EnObjetivo(g.Dispositivo)) filtros[g.Dispositivo] = e.Copia();
+                    filtroBase = e.Copia();
+                }
+                debounceFiltro.Stop();
+                debounceFiltro.Start();
+            }
             ActualizarEtiquetaFiltro();
-            AplicarFiltro();
+        }
+
+        // Pone botones y sliders según la pantalla elegida
+        void SincronizarFiltroUI()
+        {
+            var e = EstadoUI();
+            cargandoUI = true;
+            if (e != null)
+            {
+                sliderFiltro.Value = e.Intensidad;
+                slidersRgb[0].Value = e.R; slidersRgb[1].Value = e.G; slidersRgb[2].Value = e.B;
+            }
+            cargandoUI = false;
+            for (int i = 0; i < pFiltros.Count; i++)
+            {
+                pFiltros[i].Seleccionado = e != null && e.Tipo == i;
+                pFiltros[i].Enabled = !(Filtros.SoloTodas(i) && seleccion != null);
+            }
+            ActualizarEtiquetaFiltro();
         }
 
         void ActualizarEtiquetaFiltro()
         {
+            var e = EstadoUI();
+            int tipo = e == null ? -1 : e.Tipo;
             string extra;
-            if (filtro == 0) extra = "  ·  desactivado";
-            else if (filtro == 1) extra = string.Format("  ·  temperatura {0} K", (int)(6500 - 4600 * sliderFiltro.Value / 100f) / 100 * 100);
-            else if (filtro == Filtros.INVERTIDO) extra = "";
-            else if (filtro == Filtros.PERSONALIZADO) extra = string.Format("  ·  R {0}%  G {1}%  B {2}%", Filtros.Rgb[0], Filtros.Rgb[1], Filtros.Rgb[2]);
+            if (e == null) extra = "  ·  distinto en cada pantalla";
+            else if (tipo == 0) extra = "  ·  desactivado";
+            else if (tipo == 1) extra = string.Format("  ·  temperatura {0} K", (int)(6500 - 4600 * sliderFiltro.Value / 100f) / 100 * 100);
+            else if (tipo == Filtros.INVERTIDO) extra = "";
+            else if (tipo == Filtros.PERSONALIZADO) extra = string.Format("  ·  R {0}%  G {1}%  B {2}%", slidersRgb[0].Value, slidersRgb[1].Value, slidersRgb[2].Value);
             else extra = "  ·  intensidad " + sliderFiltro.Value + "%";
+            if (seleccion != null && pPantallas.Count > 0) extra += "  ·  pantalla " + NumeroPantalla(seleccion);
             lblFiltro.Text = "FILTRO" + extra;
-            bool rgb = filtro == Filtros.PERSONALIZADO;
-            sliderFiltro.Visible = filtro != 0 && filtro != Filtros.INVERTIDO && !rgb;
+            bool rgb = tipo == Filtros.PERSONALIZADO;
+            sliderFiltro.Visible = tipo > 0 && tipo != Filtros.INVERTIDO && !rgb;
             foreach (var sl in slidersRgb) sl.Visible = rgb;
             Colocar(rgb);
+        }
+
+        // Si todas las pantallas llevan el mismo filtro se usa el filtro de pantalla completa de Windows
+        // (mejor calidad, funciona con HDR); si son distintos, cada pantalla lo hace con su rampa gamma.
+        void AplicarFiltros()
+        {
+            if (gamma.Count == 0) return;
+            EstadoFiltro comun = EstadoDe(gamma[0].Dispositivo);
+            foreach (var g in gamma) if (!comun.Igual(EstadoDe(g.Dispositivo))) { comun = null; break; }
+
+            bool ok = true, recortado = false;
+            if (comun != null && comun.Tipo != 0)
+            {
+                foreach (var g in gamma) g.PonerFiltro(1, 1, 1, false);
+                ok = Filtros.Aplicar(comun);
+            }
+            else
+            {
+                Filtros.Quitar();
+                foreach (var g in gamma)
+                {
+                    float r, gg, b; bool inv;
+                    Filtros.Multiplicadores(EstadoDe(g.Dispositivo), out r, out gg, out b, out inv);
+                    g.PonerFiltro(r, gg, b, inv);
+                    if (g.FiltroRecortado) recortado = true;
+                }
+            }
+            if (!ok) lblAviso.Text = "No se ha podido aplicar el filtro (¿está abierta la Lupa de Windows?).";
+            else if (recortado) lblAviso.Text = "Windows limita el filtro en alguna pantalla. Ejecuta desbloquear_gamma.reg y reinicia.";
         }
 
         // Desplaza la parte de abajo cuando aparecen los 3 sliders RGB
@@ -1013,12 +1184,6 @@ namespace Brillo
             foreach (var kv in abajo) kv.Key.Top = kv.Value + d;
             ClientSize = new Size(ClientSize.Width, G.S(688) + d);
             ResumeLayout();
-        }
-
-        void AplicarFiltro()
-        {
-            if (!Filtros.Aplicar(filtro, sliderFiltro.Value))
-                lblAviso.Text = "No se ha podido aplicar el filtro (¿está abierta la Lupa de Windows?).";
         }
 
         protected override void SetVisibleCore(bool value)
@@ -1285,21 +1450,30 @@ namespace Brillo
             chkSoftware.Checked = soft;
             CambiarModo();
 
-            int f = 0, fi = 60;
             try
             {
                 using (var k = Registry.CurrentUser.OpenSubKey(REG))
                     if (k != null)
                     {
-                        f = Convert.ToInt32(k.GetValue("Filtro", 0)); fi = Convert.ToInt32(k.GetValue("Intensidad", 60));
-                        string[] canales = { "R", "G", "B" };
-                        for (int i = 0; i < 3; i++) slidersRgb[i].Value = Convert.ToInt32(k.GetValue(canales[i], Filtros.Rgb[i]));
+                        // versión anterior: un solo filtro para todas
+                        filtroBase = new EstadoFiltro
+                        {
+                            Tipo = Math.Max(0, Math.Min(Filtros.Nombres.Length - 1, Convert.ToInt32(k.GetValue("Filtro", 0)))),
+                            Intensidad = Convert.ToInt32(k.GetValue("Intensidad", 60)),
+                            R = Convert.ToInt32(k.GetValue("R", 100)), G = Convert.ToInt32(k.GetValue("G", 80)), B = Convert.ToInt32(k.GetValue("B", 60))
+                        };
+                        // por pantalla: "\\.\DISPLAY1=tipo,intensidad,r,g,b;..."
+                        foreach (var par in Convert.ToString(k.GetValue("FiltrosPantallas", "")).Split(';'))
+                        {
+                            int igual = par.IndexOf('=');
+                            if (igual > 0) filtros[par.Substring(0, igual)] = EstadoFiltro.Leer(par.Substring(igual + 1));
+                        }
                     }
             }
             catch { }
-            sliderFiltro.Value = fi;
+            SincronizarFiltroUI();
             debounceFiltro.Stop();
-            PonerFiltro(Math.Max(0, Math.Min(Filtros.Nombres.Length - 1, f)));
+            AplicarFiltros();
 
             int actual = -1;
             if (!soft)
@@ -1455,6 +1629,17 @@ namespace Brillo
                 }
             }
             MarcarPantalla();
+            if (iniciado)
+            {
+                // las rampas nuevas empiezan neutras: volvemos a poner brillo por software y filtros
+                foreach (var g in gamma)
+                {
+                    int v;
+                    if ((chkSoftware.Checked || !TieneHardware(g.Dispositivo)) && valores.TryGetValue(g.Dispositivo, out v)) g.Poner(v);
+                }
+                AplicarFiltros();
+                SincronizarFiltroUI();
+            }
             cabecera.Subtitulo = pPantallas.Count > 0 ? "" : "1 pantalla";
             cabecera.Invalidate();
         }
@@ -1490,6 +1675,7 @@ namespace Brillo
                 sinAplicar = false;
                 cabecera.Value = v;
             }
+            SincronizarFiltroUI();
             slider.Focus();
         }
 
@@ -1584,9 +1770,12 @@ namespace Brillo
                 using (var k = Registry.CurrentUser.CreateSubKey(REG))
                 {
                     k.SetValue("Software", chkSoftware.Checked ? 1 : 0);
-                    k.SetValue("Filtro", filtro);
-                    k.SetValue("Intensidad", sliderFiltro.Value);
-                    k.SetValue("R", Filtros.Rgb[0]); k.SetValue("G", Filtros.Rgb[1]); k.SetValue("B", Filtros.Rgb[2]);
+                    k.SetValue("Filtro", filtroBase.Tipo);
+                    k.SetValue("Intensidad", filtroBase.Intensidad);
+                    k.SetValue("R", filtroBase.R); k.SetValue("G", filtroBase.G); k.SetValue("B", filtroBase.B);
+                    var partes = new List<string>();
+                    foreach (var kv in filtros) partes.Add(kv.Key + "=" + kv.Value);
+                    k.SetValue("FiltrosPantallas", string.Join(";", partes.ToArray()));
                     k.SetValue("Inactividad", chkInactividad.Checked ? 1 : 0);
                     k.SetValue("InactividadValor", (int)numInactividad.Value);
                     k.SetValue("InactividadHoras", unidadHoras ? 1 : 0);
